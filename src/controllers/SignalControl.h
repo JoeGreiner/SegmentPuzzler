@@ -19,6 +19,7 @@
 #include <itkDataObject.h>
 #include <src/viewers/itkSignal.h>
 #include "src/viewers/LayerDisplayOptions.h"
+#include "src/notes/NoteStore.h"
 #include <QAction>
 #include <QWidget>
 #include <QSplitter>
@@ -144,6 +145,18 @@ public:
     QMenu *populateDataMenu(QMenu *menu, QAction *loadSampleDataAction);
     void populateSegmentationMenu(QMenu *menu);
     int preferredSidebarWidthHint() const;
+
+    struct NoteLayerRestoreResult {
+        QStringList missingLayers;
+        QStringList ambiguousLayers;
+    };
+    segment_puzzler::notes::VoxelCoord referenceCropOffset() const;
+    QString referenceSourcePath() const;
+    segment_puzzler::notes::NoteLabels sampleNoteLabelsAtLocalVoxel(int x, int y, int z) const;
+    std::vector<segment_puzzler::notes::NoteLayerState> captureNoteLayers() const;
+    NoteLayerRestoreResult restoreNoteLayers(
+        const std::vector<segment_puzzler::notes::NoteLayerState> &savedLayers,
+        const QString &notesBaseDir = {});
 
 signals:
     void preferredSidebarWidthChanged();

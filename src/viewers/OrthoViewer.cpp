@@ -266,6 +266,9 @@ InteractionModePresentation currentInteractionModePresentation(const AnnotationS
     }
 
     // The badge shows tool-specific left/right actions plus the shared middle-click pan gesture.
+    if (viewer->activeTool == SliceViewer::ToolMode::AddNote) {
+        return createSingleActionWithPan("Add Note", QColor("#f5a623"));
+    }
     if (viewer->activeTool == SliceViewer::ToolMode::SelectColor) {
         if (viewer->isPaintModeActive() || viewer->isPaintBoundaryModeActive()) {
             return createSingleActionWithPan("Pick Paint Color", QColor("#9d85ff"));
@@ -373,10 +376,10 @@ std::vector<ShortcutHintPresentation> currentShortcutHintPresentation(const Anno
                            "Press + to zoom in or - to zoom out in all linked viewers.",
                            isFlashed("zoom")),
         createShortcutHint("images", "Space", "Images",
-                           "Hold Space to temporarily show only loaded source images and hide slice indicators.",
+                           "Hold Space to show only source images and hide slice indicators and note pins.",
                            (viewer != nullptr && viewer->isImageOnlyMode()) || isFlashed("images")),
         createShortcutHint("annotations", "A", "Annotations",
-                           "Hold A to temporarily hide loaded source images and slice indicators while keeping annotations and overlays.",
+                           "Hold A to show annotations and overlays without source images, slice indicators or note pins.",
                            (viewer != nullptr && viewer->isOverlayOnlyMode()) || isFlashed("annotations")),
         createShortcutHint("slice", "↑/↓", "Indexing",
                            "Press the arrow keys to move one slice up or down in the current stack.",
@@ -412,6 +415,18 @@ std::vector<ShortcutHintPresentation> currentShortcutHintPresentation(const Anno
                            "Press N to open a 3D surface view of all segments at once.",
                            isFlashed("n")),
     };
+
+    if (viewer != nullptr && viewer->isNotesEnabled()) {
+        hints.push_back(createShortcutHint("t", "T", "Note",
+                           "Hold T and left-click to place a note at the clicked 3D coordinate.",
+                           activeTool == SliceViewer::ToolMode::AddNote || isFlashed("t")));
+        hints.push_back(createShortcutHint("f5", "F5", "Note Pins",
+                           "Press F5 to show or hide note pins and labels in all slice views.",
+                           isFlashed("f5")));
+        hints.push_back(createShortcutHint("f6", "F6", "Notes",
+                           "Press F6 to open the notes table.",
+                           isFlashed("f6")));
+    }
 
     for (auto &hint : hints) {
         hint.flashColor = shortcutFlashColors.value(hint.id);
@@ -1015,6 +1030,10 @@ OrthoViewer::OrthoViewer(std::shared_ptr<GraphBase> graphBaseIn, TaskRunner *tas
     zy->setOrthoViewer(this);
     xy->setOrthoViewer(this);
     xz->setOrthoViewer(this);
+    for (auto *viewer : {xy, xz, zy}) {
+        connect(viewer, &AnnotationSliceViewer::notePlacementRequested,
+                this, &OrthoViewer::notePlacementRequested);
+    }
 
     if (taskRunner != nullptr) {
         const auto updateInteraction = [this](bool busy) {
@@ -1391,31 +1410,37 @@ void OrthoViewer::adjustSplittersForCurrentZoom() {
 
 
 void OrthoViewer::addSignal(itkSignalBase *signal) {
-    std::lock_guard<std::mutex> lock(viewerListMutex);
-    if (!initialized) { initialize(); }
-    const bool isFirstSignal = xy->signalList.empty();
-    zy->addSignal(new SliceViewerITKSignal(signal, zy->getSliceIndex(), 0));
-    xz->addSignal(new SliceViewerITKSignal(signal, xz->getSliceIndex(), 1));
-    xy->addSignal(new SliceViewerITKSignal(signal, xy->getSliceIndex(), 2));
+    {
+        std::lock_guard<std::mutex> lock(viewerListMutex);
+        if (!initialized) { initialize(); }
+        const bool isFirstSignal = xy->signalList.empty();
+        zy->addSignal(new SliceViewerITKSignal(signal, zy->getSliceIndex(), 0));
+        xz->addSignal(new SliceViewerITKSignal(signal, xz->getSliceIndex(), 1));
+        xy->addSignal(new SliceViewerITKSignal(signal, xy->getSliceIndex(), 2));
 
-    if (isFirstSignal && signal != nullptr && signal->getImageBase().IsNotNull()) {
-        setVoxelSpacing(voxel_geometry::fromItkSpacing(signal->getImageBase()->GetSpacing()));
-    } else {
-        refreshZoomLayout();
+        if (isFirstSignal && signal != nullptr && signal->getImageBase().IsNotNull()) {
+            setVoxelSpacing(voxel_geometry::fromItkSpacing(signal->getImageBase()->GetSpacing()));
+        } else {
+            refreshZoomLayout();
+        }
+        sliderXY->setMinimum(0);
+        sliderZY->setMinimum(0);
+        sliderXZ->setMinimum(0);
+        sliderXY->setMaximum(xy->signalList.front()->getDimZ() - 1);
+        sliderZY->setMaximum(xy->signalList.front()->getDimX() - 1);
+        sliderXZ->setMaximum(xy->signalList.front()->getDimY() - 1);
     }
-    sliderXY->setMinimum(0);
-    sliderZY->setMinimum(0);
-    sliderXZ->setMinimum(0);
-    sliderXY->setMaximum(xy->signalList.front()->getDimZ() - 1);
-    sliderZY->setMaximum(xy->signalList.front()->getDimX() - 1);
-    sliderXZ->setMaximum(xy->signalList.front()->getDimY() - 1);
+    emit signalsChanged();
 }
 
 void OrthoViewer::removeSignal(itkSignalBase *signal) {
-    std::lock_guard<std::mutex> lock(viewerListMutex);
-    zy->removeSignal(signal);
-    xz->removeSignal(signal);
-    xy->removeSignal(signal);
+    {
+        std::lock_guard<std::mutex> lock(viewerListMutex);
+        zy->removeSignal(signal);
+        xz->removeSignal(signal);
+        xy->removeSignal(signal);
+    }
+    emit signalsChanged();
 }
 
 std::vector<itkSignalBase *> OrthoViewer::signalRenderOrder() {
@@ -2002,6 +2027,49 @@ void OrthoViewer::centerViewportsToXYZImageSpace(int x, int y, int z) {
     centerViewportOnSlicePixel(scrollAreaXY, xy, x, y);
     centerViewportOnSlicePixel(scrollAreaXZ, xz, x, z);
     centerViewportOnSlicePixel(scrollAreaZY, zy, z, y);
+}
+
+void OrthoViewer::setNotesEnabled(bool enabled) {
+    for (auto *viewer : {xy, xz, zy}) {
+        if (viewer != nullptr) {
+            viewer->setNotesEnabled(enabled);
+        }
+    }
+    refreshInteractionModeIndicators();
+}
+
+void OrthoViewer::setNotePins(const std::vector<NotePinOverlay> &pins) {
+    for (auto *viewer : {xy, xz, zy}) {
+        if (viewer != nullptr) {
+            viewer->setNotePins(pins);
+        }
+    }
+}
+
+void OrthoViewer::setNotesVisible(bool visible) {
+    for (auto *viewer : {xy, xz, zy}) {
+        if (viewer != nullptr) {
+            viewer->setNotesVisible(visible);
+        }
+    }
+}
+
+bool OrthoViewer::navigateToXYZ(int x, int y, int z, bool alwaysCenter) {
+    if (xy == nullptr || xz == nullptr || zy == nullptr) {
+        return false;
+    }
+    if (!xy->isSliceIndexValid(z) || !xz->isSliceIndexValid(y) || !zy->isSliceIndexValid(x)) {
+        return false;
+    }
+
+    xy->setSliceIndex(z);
+    xz->setSliceIndex(y);
+    zy->setSliceIndex(x);
+
+    centerViewportOnSlicePixel(scrollAreaXY, xy, x, y, alwaysCenter);
+    centerViewportOnSlicePixel(scrollAreaXZ, xz, x, z, alwaysCenter);
+    centerViewportOnSlicePixel(scrollAreaZY, zy, z, y, alwaysCenter);
+    return true;
 }
 
 void OrthoViewer::centerViewportOnSlicePixel(QScrollArea *scrollArea,

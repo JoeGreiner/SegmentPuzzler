@@ -2137,11 +2137,8 @@ QString SegmentTableDialog::suggestedCsvExportPath(const QString &storedDefaultS
         QStringLiteral("Segmentation"),
         QStringLiteral("_features.csv"));
 
-    if (graphBase->lastExportPathThisSession.isEmpty()) {
-        return sourceBasedPath;
-    }
-    return QDir(QFileInfo(graphBase->lastExportPathThisSession).absolutePath())
-        .filePath(QFileInfo(sourceBasedPath).fileName());
+    return export_path_utils::withSessionExportDirectory(
+        sourceBasedPath, graphBase->lastExportPathThisSession);
 }
 
 void SegmentTableDialog::onExportCsvClicked() {

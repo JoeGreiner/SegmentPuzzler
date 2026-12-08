@@ -1580,11 +1580,8 @@ QString SignalControl::suggestedSegmentationExportPath(const QString &storedDefa
         QStringLiteral("Segmentation"),
         QStringLiteral(".nrrd"));
 
-    if (graphBase->lastExportPathThisSession.isEmpty()) {
-        return sourceBasedPath;
-    }
-    return QDir(QFileInfo(graphBase->lastExportPathThisSession).absolutePath())
-        .filePath(QFileInfo(sourceBasedPath).fileName());
+    return export_path_utils::withSessionExportDirectory(
+        sourceBasedPath, graphBase->lastExportPathThisSession);
 }
 
 std::optional<slice_geometry::Dimensions3D> SignalControl::expectedDimensionsForNewSignal(
@@ -4317,4 +4314,276 @@ bool SignalControl::isSegmentsItem(QTreeWidgetItem *item) const {
 bool SignalControl::insertImageSegmenttype(dataType::SegmentsStorage::Pointer image,
     size_t &signalIndexGlobalOut, bool forceShapeOfSegments, std::shared_ptr<volume_io::VolumeContext> context) {
     return insertTypedImage<dataType::SegmentIdType>(image, signalIndexGlobalOut, forceShapeOfSegments, std::move(context));
+}
+
+namespace {
+
+struct LiveSignalEntry {
+    itkSignalBase *signal = nullptr;
+    QTreeWidget *tree = nullptr;
+    segment_puzzler::notes::LayerKind kind = segment_puzzler::notes::LayerKind::Unknown;
+    QString resolvedPath;
+};
+
+QString resolveSignalSourcePath(itkSignalBase *signal, segment_puzzler::notes::LayerKind kind) {
+    using segment_puzzler::notes::LayerKind;
+    if (signal == nullptr || kind == LayerKind::Edges) {
+        return {};
+    }
+    if (kind == LayerKind::Segmentation || kind == LayerKind::Supervoxels) {
+        return signal->sourceFilePath;
+    }
+    if (!signal->sourceFilePath.isEmpty()) {
+        return signal->sourceFilePath;
+    }
+    if (signal->volumeContext != nullptr) {
+        return signal->volumeContext->sourcePath;
+    }
+    return {};
+}
+
+std::vector<LiveSignalEntry> collectLiveNoteLayers(const SignalControl *control) {
+    using segment_puzzler::notes::LayerKind;
+    std::vector<LiveSignalEntry> entries;
+    auto collectTree = [&](QTreeWidget *tree, LayerKind defaultKind) {
+        if (tree == nullptr) {
+            return;
+        }
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            QTreeWidgetItem *item = tree->topLevelItem(i);
+            const size_t idx = signal_tree::signalIndex(item);
+            if (idx >= control->allSignalList.size() || control->allSignalList[idx] == nullptr) {
+                continue;
+            }
+            itkSignalBase *sig = control->allSignalList[idx];
+            LayerKind kind = defaultKind;
+            if (tree == control->signalTreeWidget) {
+                if (sig == control->segmentsGraph
+                    || (control->graphBase != nullptr && sig == control->graphBase->pWorkingSegments)) {
+                    kind = LayerKind::Supervoxels;
+                } else if ((control->graphBase != nullptr && sig == control->graphBase->pEdgesInitialSegmentsITKSignal)
+                           || sig->usesEdgeStatusColors()) {
+                    kind = LayerKind::Edges;
+                } else {
+                    kind = LayerKind::Image;
+                }
+            }
+            entries.push_back(LiveSignalEntry{sig, tree, kind, resolveSignalSourcePath(sig, kind)});
+        }
+    };
+
+    collectTree(control->signalTreeWidget, LayerKind::Image);
+    collectTree(control->probabilityTreeWidget, LayerKind::Boundary);
+    collectTree(control->refinementTreeWidget, LayerKind::Refinement);
+    collectTree(control->segmentationTreeWidget, LayerKind::Segmentation);
+    return entries;
+}
+
+void applyNoteLayerDisplay(itkSignalBase *sig, const segment_puzzler::notes::NoteLayerState &saved) {
+    sig->setAlpha(static_cast<unsigned char>(std::clamp(saved.alpha, 0, 255)));
+
+    if (sig->supportsNormControl() && !sig->usesCategoricalColors() && !sig->usesEdgeStatusColors()) {
+        if (saved.colorHex.has_value()) {
+            if (const QColor color(*saved.colorHex); color.isValid()) {
+                sig->setMainColor(color);
+            }
+        }
+        if (saved.blendMode.has_value()) {
+            const QString blend = saved.blendMode->trimmed().toLower();
+            if (blend == QStringLiteral("additive")) {
+                sig->setBlendMode(itkSignalBase::BlendMode::Additive);
+            } else if (blend == QStringLiteral("over")) {
+                sig->setBlendMode(itkSignalBase::BlendMode::SourceOver);
+            }
+        }
+        if (saved.range.has_value()
+            && std::isfinite(saved.range->lower)
+            && std::isfinite(saved.range->upper)) {
+            sig->setNorm(saved.range->lower, saved.range->upper);
+        }
+    } else if (sig->usesCategoricalColors()) {
+        if (saved.labelRenderMode.has_value()) {
+            const QString mode = saved.labelRenderMode->trimmed().toLower();
+            if (mode == QStringLiteral("boundaries")) {
+                sig->setLabelRenderMode(itkSignalBase::LabelRenderMode::Boundaries);
+            } else if (mode == QStringLiteral("filled")) {
+                sig->setLabelRenderMode(itkSignalBase::LabelRenderMode::Filled);
+            }
+        }
+        if (saved.outlineWidth.has_value()) {
+            sig->setLabelBoundaryWidth(*saved.outlineWidth);
+        }
+    }
+}
+
+} // namespace
+
+segment_puzzler::notes::VoxelCoord SignalControl::referenceCropOffset() const {
+    auto cropFrom = [](const itkSignalBase *sig) -> std::optional<segment_puzzler::notes::VoxelCoord> {
+        if (sig != nullptr && sig->volumeContext != nullptr && sig->volumeContext->crop.has_value()) {
+            const auto &start = sig->volumeContext->crop->start;
+            return segment_puzzler::notes::VoxelCoord{
+                static_cast<std::int64_t>(start[0]),
+                static_cast<std::int64_t>(start[1]),
+                static_cast<std::int64_t>(start[2])
+            };
+        }
+        return std::nullopt;
+    };
+
+    if (graphBase != nullptr) {
+        if (const auto off = cropFrom(graphBase->pSelectedSegmentationSignal)) return *off;
+        if (const auto off = cropFrom(graphBase->pWorkingSegments)) return *off;
+    }
+    if (const auto off = cropFrom(segmentsGraph)) return *off;
+    for (const auto *sig : allSignalList) {
+        if (const auto off = cropFrom(sig)) return *off;
+    }
+    return {0, 0, 0};
+}
+
+QString SignalControl::referenceSourcePath() const {
+    using segment_puzzler::notes::LayerKind;
+    const auto liveEntries = collectLiveNoteLayers(this);
+    for (const LayerKind preferred : {LayerKind::Image, LayerKind::Supervoxels, LayerKind::Segmentation}) {
+        for (const auto &entry : liveEntries) {
+            if (entry.kind == preferred && !entry.resolvedPath.isEmpty()) {
+                return entry.resolvedPath;
+            }
+        }
+    }
+    return {};
+}
+
+segment_puzzler::notes::NoteLabels SignalControl::sampleNoteLabelsAtLocalVoxel(int x, int y, int z) const {
+    segment_puzzler::notes::NoteLabels labels;
+    if (graphBase == nullptr || x < 0 || y < 0 || z < 0) {
+        return labels;
+    }
+    const itk::Index<3> idx{{x, y, z}};
+    if (graphBase->pSelectedSegmentation != nullptr
+        && graphBase->pSelectedSegmentation->GetLargestPossibleRegion().IsInside(idx)) {
+        labels.segmentation = static_cast<std::uint64_t>(graphBase->pSelectedSegmentation->GetPixel(idx));
+    }
+    if (graphBase->pWorkingSegmentsImage != nullptr
+        && graphBase->pWorkingSegmentsImage->GetLargestPossibleRegion().IsInside(idx)) {
+        labels.working = static_cast<std::uint64_t>(graphBase->pWorkingSegmentsImage->GetPixel(idx));
+    }
+    return labels;
+}
+
+std::vector<segment_puzzler::notes::NoteLayerState> SignalControl::captureNoteLayers() const {
+    using namespace segment_puzzler::notes;
+    std::unordered_map<itkSignalBase *, LiveSignalEntry> bySignal;
+    for (auto &entry : collectLiveNoteLayers(this)) {
+        bySignal.emplace(entry.signal, std::move(entry));
+    }
+
+    const std::vector<itkSignalBase *> orderedSignals =
+        orthoViewer != nullptr ? orthoViewer->signalRenderOrder() : allSignalList;
+
+    std::vector<NoteLayerState> captured;
+    captured.reserve(orderedSignals.size());
+    for (itkSignalBase *sig : orderedSignals) {
+        const auto it = bySignal.find(sig);
+        if (it == bySignal.end()) {
+            continue;
+        }
+        const LiveSignalEntry &entry = it->second;
+        NoteLayerState state;
+        state.name = sig->name;
+        state.kind = entry.kind;
+        state.path = entry.resolvedPath;
+        state.visible = sig->getIsActive();
+        state.alpha = std::clamp(static_cast<int>(sig->getAlpha()), 0, 255);
+
+        if (sig->supportsNormControl() && !sig->usesCategoricalColors() && !sig->usesEdgeStatusColors()) {
+            state.colorHex = QColor::fromRgb(sig->getColor()).name(QColor::HexRgb);
+            state.blendMode = sig->getBlendMode() == itkSignalBase::BlendMode::Additive
+                ? QStringLiteral("additive")
+                : QStringLiteral("over");
+            state.range = segment_puzzler::notes::IntensityRange{sig->getNormLower(), sig->getNormUpper()};
+        } else if (sig->usesCategoricalColors()) {
+            state.labelRenderMode = sig->getLabelRenderMode() == itkSignalBase::LabelRenderMode::Boundaries
+                ? QStringLiteral("boundaries")
+                : QStringLiteral("filled");
+            state.outlineWidth = sig->getLabelBoundaryWidth();
+        }
+        captured.push_back(std::move(state));
+    }
+    return captured;
+}
+
+SignalControl::NoteLayerRestoreResult SignalControl::restoreNoteLayers(
+    const std::vector<segment_puzzler::notes::NoteLayerState> &savedLayers,
+    const QString &notesBaseDir) {
+    using namespace segment_puzzler::notes;
+    NoteLayerRestoreResult result;
+    if (savedLayers.empty() || (taskRunner != nullptr && taskRunner->isBusy())) {
+        return result;
+    }
+
+    const std::vector<LiveSignalEntry> liveEntries = collectLiveNoteLayers(this);
+    std::vector<LayerCandidate> candidates;
+    candidates.reserve(liveEntries.size());
+    for (const auto &entry : liveEntries) {
+        candidates.push_back(LayerCandidate{entry.signal->name, entry.kind, entry.resolvedPath});
+    }
+
+    const LayerMatchResult match = matchSavedLayers(savedLayers, candidates, notesBaseDir);
+    result.missingLayers = match.missingLayers;
+    result.ambiguousLayers = match.ambiguousLayers;
+
+    // Unhide any currently hidden group that contains a layer we need to make visible.
+    std::unordered_set<QTreeWidget *> treesToUnhide;
+    for (size_t i = 0; i < savedLayers.size(); ++i) {
+        const int liveIdx = match.matchedCandidateIndices[i];
+        if (liveIdx < 0 || !savedLayers[i].visible) {
+            continue;
+        }
+        QTreeWidget *tree = liveEntries[static_cast<size_t>(liveIdx)].tree;
+        const auto groupIt = layerGroupVisibility.find(tree);
+        if (groupIt != layerGroupVisibility.end() && !groupIt->second.visible) {
+            treesToUnhide.insert(tree);
+        }
+    }
+    for (QTreeWidget *tree : treesToUnhide) {
+        if (auto *button = layerGroupVisibility[tree].button; button != nullptr) {
+            button->setChecked(true);
+        } else {
+            setLayerGroupVisible(tree, true);
+        }
+    }
+
+    std::vector<itkSignalBase *> restoredOrder;
+    for (size_t i = 0; i < savedLayers.size(); ++i) {
+        const int liveIdx = match.matchedCandidateIndices[i];
+        if (liveIdx < 0) {
+            continue;
+        }
+        const NoteLayerState &saved = savedLayers[i];
+        const LiveSignalEntry &live = liveEntries[static_cast<size_t>(liveIdx)];
+        itkSignalBase *sig = live.signal;
+
+        const auto groupIt = layerGroupVisibility.find(live.tree);
+        if (groupIt == layerGroupVisibility.end() || groupIt->second.visible) {
+            sig->setIsActive(saved.visible);
+        }
+
+        applyNoteLayerDisplay(sig, saved);
+        restoredOrder.push_back(sig);
+    }
+
+    if (orthoViewer != nullptr && !restoredOrder.empty()) {
+        orthoViewer->setSignalRenderOrder(restoredOrder);
+    }
+
+    for (QTreeWidget *tree : {signalTreeWidget, probabilityTreeWidget, refinementTreeWidget, segmentationTreeWidget}) {
+        updateLayerSelectionState(tree);
+    }
+
+    if (orthoViewer != nullptr) {
+        refreshAfterVisibilityChange();
+    }
+    return result;
 }

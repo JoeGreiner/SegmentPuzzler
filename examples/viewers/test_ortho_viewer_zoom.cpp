@@ -4,6 +4,7 @@
 #include "src/qtUtils/TaskRunner.h"
 
 #include <QApplication>
+#include <QKeyEvent>
 #include <QMainWindow>
 #include <QScrollBar>
 #include <QMouseEvent>
@@ -58,6 +59,30 @@ void processDeferredLayout() {
     QApplication::processEvents();
     QApplication::sendPostedEvents();
     QApplication::processEvents();
+}
+
+bool testNotePinVisibility(OrthoViewer &viewer) {
+    const auto pinIsDrawn = [&]() {
+        const auto image = viewer.xy->grab().toImage();
+        viewer.setNotePins({{"n-001", 50, 40, 0, "Review"}});
+        const bool changed = viewer.xy->grab().toImage() != image;
+        viewer.setNotePins({});
+        return changed;
+    };
+    bool passed = true;
+    for (bool visible : {false, true}) {
+        viewer.setNotesVisible(visible);
+        for (auto key : {Qt::Key_A, Qt::Key_Space}) {
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
+            QApplication::sendEvent(viewer.xy, &press);
+            passed &= !pinIsDrawn();
+            QApplication::sendEvent(viewer.xy, &release);
+            passed &= pinIsDrawn() == visible;
+        }
+    }
+    if (!passed) std::cerr << "A and Space must hide pins and restore the previous visibility\n";
+    return passed;
 }
 
 bool testRenderingDuringTasks() {
@@ -199,6 +224,7 @@ int main(int argc, char *argv[]) {
     processDeferredLayout();
 
     bool passed = testRenderingDuringTasks();
+    passed &= testNotePinVisibility(*orthoViewer);
     const auto loadedSpacing = orthoViewer->getVoxelSpacing();
     passed &= expectNear("loaded X spacing", loadedSpacing.x, 0.25);
     passed &= expectNear("loaded Y spacing", loadedSpacing.y, 0.25);

@@ -92,6 +92,11 @@ public:
     void setOverlayOnlyMode(bool enabled);
     bool hasViewerInputFocus() const;
 
+    void setNotesEnabled(bool enabled);
+    void setNotePins(const std::vector<NotePinOverlay> &pins);
+    void setNotesVisible(bool visible);
+    bool navigateToXYZ(int x, int y, int z, bool alwaysCenter = false);
+
 
     std::shared_ptr<GraphBase> graphBase;
     TaskRunner *taskRunner;
@@ -112,6 +117,8 @@ public:
 signals:
     void sendStatusMessage(QString, int timeoutMs = 0);
     void viewerInputFocusChanged(bool active);
+    void notePlacementRequested(int localX, int localY, int localZ);
+    void signalsChanged();
 
 public slots:
     void receiveStatusMessage(QString string, int timeoutMs = 0);

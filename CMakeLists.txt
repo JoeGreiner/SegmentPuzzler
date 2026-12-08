@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(SegmentPuzzler LANGUAGES CXX VERSION 0.4.5)
+project(SegmentPuzzler LANGUAGES CXX VERSION 0.4.6)
 string(TOLOWER "${PROJECT_NAME}" PROJECT_NAME_LOWER)
 set(CMAKE_CXX_STANDARD 17)
 set(BUILD_SHARED_LIBS ON)
@@ -421,7 +421,11 @@ set(QT_RESOURCES
         resources/citation.qrc
         qdarkstyle/dark/style.qrc
         )
-set(SRC_CORRECT_ORDER ${SRC_UTILS} ${SRC_ITKIMAGEFILTERS} ${SRC_SEGMENTHANDLERS} ${SRC_VIEWERS} ${SRCS} ${QT_RESOURCES})
+set(SRC_NOTES
+        src/notes/NoteStore.cpp
+        src/notes/NoteListDialog.cpp
+        )
+set(SRC_CORRECT_ORDER ${SRC_UTILS} ${SRC_ITKIMAGEFILTERS} ${SRC_SEGMENTHANDLERS} ${SRC_NOTES} ${SRC_VIEWERS} ${SRCS} ${QT_RESOURCES})
 if (WIN32)
     list(APPEND SRC_CORRECT_ORDER resources/SegmentPuzzler.rc)
 endif()
@@ -532,6 +536,18 @@ if (BUILD_TESTING)
     set_target_properties(test_VolumeRegionIO PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     target_link_libraries(test_VolumeRegionIO PRIVATE segmentpuzzler_volume_io)
     add_test(NAME VolumeRegionIO COMMAND test_VolumeRegionIO)
+
+    add_executable(test_NoteStore examples/viewers/test_note_store.cpp src/notes/NoteStore.cpp)
+    target_include_directories(test_NoteStore PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_NoteStore PRIVATE ${SEGMENT_PUZZLER_QT_CORE_LIBRARY})
+    add_test(NAME NoteStore COMMAND test_NoteStore)
+
+    add_executable(test_NoteListDialog examples/viewers/test_note_list_dialog.cpp
+            src/notes/NoteStore.cpp src/notes/NoteListDialog.cpp)
+    target_include_directories(test_NoteListDialog PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_NoteListDialog PRIVATE ${SEGMENT_PUZZLER_QT_WIDGET_LIBRARIES})
+    add_test(NAME NoteListDialog COMMAND test_NoteListDialog)
+    set_tests_properties(NoteListDialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
     add_executable(test_VolumeFileDialog examples/viewers/test_volume_file_dialog.cpp
             src/qtUtils/VolumeFileDialog.cpp src/qtUtils/QImageSelectionRadioButtons.cpp)
@@ -740,7 +756,7 @@ if (BUILD_TESTING)
     set_tests_properties(NonOverlappingTransfer OrthoViewerZoom SplitPreviewAfterMerge PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
     if (TARGET ${SEGMENT_PUZZLER_QT_PACKAGE}::QOffscreenIntegrationPlugin)
-        set_property(TEST NonOverlappingTransfer OrthoViewerZoom SplitPreviewAfterMerge APPEND PROPERTY ENVIRONMENT
+        set_property(TEST NoteListDialog NonOverlappingTransfer OrthoViewerZoom SplitPreviewAfterMerge APPEND PROPERTY ENVIRONMENT
                 "QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:${SEGMENT_PUZZLER_QT_PACKAGE}::QOffscreenIntegrationPlugin>")
     endif ()
     add_test(NAME ITKSignalColorLookup

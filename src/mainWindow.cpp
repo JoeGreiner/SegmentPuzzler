@@ -21,6 +21,7 @@
 #include <QInputDialog>
 #include <QListWidget>
 #include <QPointer>
+#include <QSettings>
 #include <QStyle>
 #include <QTimer>
 #include <QTreeWidget>
@@ -33,6 +34,7 @@
 #include <optional>
 #include <utility>
 #include "src/utils/utils.h"
+#include "src/utils/ExportPathUtils.h"
 #include "src/utils/systemStats.h"
 #include "src/qtUtils/WindowStats.h"
 #include "src/controllers/SignalControl.h"
@@ -45,6 +47,7 @@
 #include "src/qtUtils/ImageNormalizationSettingsDialog.h"
 #include "src/qtUtils/GraphicsSettings.h"
 #include "src/qtUtils/VoxelSpacingDialog.h"
+#include "src/notes/NoteListDialog.h"
 #include "src/utils/AppLogger.h"
 
 MainWindow::~MainWindow() = default;
@@ -674,6 +677,64 @@ MainWindow::MainWindow() {
     });
     connect(myOrthowindow, &OrthoViewer::sendStatusMessage, this, &MainWindow::receiveStatusMessage);
 
+    noteStore = new segment_puzzler::notes::NoteStore(this);
+    if (selectedSegmentationAutosave != nullptr) {
+        noteStore->setRecoveryEnabled(selectedSegmentationAutosave->currentSettings().enabled);
+    }
+    connect(noteStore, &segment_puzzler::notes::NoteStore::recoverySaved,
+            this, [](const QString &path) {
+                SP_LOG_INFO("recovery", QStringLiteral("Saved notes recovery to %1").arg(path));
+            });
+    // Deliver recovery errors after the action's own success message.
+    connect(noteStore, &segment_puzzler::notes::NoteStore::recoveryFailed,
+            this, [this](const QString &error) {
+                SP_LOG_ERROR("recovery", QStringLiteral("Notes recovery failed: %1").arg(error));
+                myOrthowindow->receiveStatusMessage(tr("Notes recovery failed: %1").arg(error), 5000);
+            }, Qt::QueuedConnection);
+    myOrthowindow->setNotesEnabled(true);
+    connect(myOrthowindow, &OrthoViewer::notePlacementRequested,
+            this, &MainWindow::handleNotePlacementRequested);
+    connect(myOrthowindow, &OrthoViewer::signalsChanged,
+            this, [this]() {
+                const QString refPath = mySignalControl->referenceSourcePath();
+                noteStore->setRecoveryStem(refPath.isEmpty() ? QString() : export_path_utils::sourceStem(refPath));
+                syncNotePinsToViewer();
+            });
+    connect(noteStore, &segment_puzzler::notes::NoteStore::notesChanged,
+            this, [this]() {
+                discardNotesQuitConfirmed = false;
+                syncNotePinsToViewer();
+            });
+    connect(mySignalControl, &SignalControl::selectedSegmentationChanged,
+            this, &MainWindow::syncNotePinsToViewer);
+
+    viewMenu->addSeparator();
+    auto *showNotesAction = viewMenu->addAction(tr("&Notes..."));
+    showNotesAction->setShortcut(Qt::Key_F6);
+    showNotesAction->setAutoRepeat(false);
+    connect(showNotesAction, &QAction::triggered, this, [this]() {
+        if (myOrthowindow != nullptr) {
+            myOrthowindow->flashShortcutLegendKey("f6");
+        }
+        showNotesDialog();
+    });
+
+    toggleShowNotePinsAction = viewMenu->addAction(tr("Show Note Pins"));
+    toggleShowNotePinsAction->setShortcut(Qt::Key_F5);
+    toggleShowNotePinsAction->setAutoRepeat(false);
+    toggleShowNotePinsAction->setCheckable(true);
+    toggleShowNotePinsAction->setChecked(true);
+    connect(toggleShowNotePinsAction, &QAction::toggled, myOrthowindow, &OrthoViewer::setNotesVisible);
+    connect(toggleShowNotePinsAction, &QAction::triggered, this, [this]() {
+        myOrthowindow->flashShortcutLegendKey("f5");
+    });
+
+    QAction *loadNotesAction = viewMenu->addAction(tr("Load Notes..."));
+    connect(loadNotesAction, &QAction::triggered, this, [this]() { loadNotes(); });
+
+    QAction *saveNotesAction = viewMenu->addAction(tr("Save Notes..."));
+    connect(saveNotesAction, &QAction::triggered, this, [this]() { saveNotes(); });
+
     auto *viewerInputStatus = new QLabel(this);
     viewerInputStatus->setContentsMargins(6, 0, 6, 0);
     statusBar()->addPermanentWidget(viewerInputStatus);
@@ -723,41 +784,70 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 }
 
 bool MainWindow::confirmOrDeferQuit(PendingQuit requestedQuit) {
-    if (!quitApproved && selectedSegmentationAutosave != nullptr
-        && selectedSegmentationAutosave->hasUnsavedSegmentations()) {
-        if (!discardQuitConfirmed) {
-            QMessageBox confirmation(this);
-            confirmation.setIcon(QMessageBox::Warning);
-            confirmation.setWindowTitle(tr("Unsaved Segmentations"));
-            confirmation.setText(
-                tr("One or more segmentations have unsaved changes."));
-            confirmation.setInformativeText(
-                selectedSegmentationAutosave->hasUnsavedRecovery()
-                    ? tr("Discarding them will also delete their recovery files.")
-                    : tr("Discarding them will permanently lose the unsaved changes."));
-            auto *discardButton = confirmation.addButton(
-                tr("Discard and Quit"), QMessageBox::DestructiveRole);
-            auto *cancelButton = confirmation.addButton(QMessageBox::Cancel);
-            confirmation.setDefaultButton(cancelButton);
-            confirmation.setEscapeButton(cancelButton);
-            confirmation.exec();
-            if (confirmation.clickedButton() != discardButton) {
-                pendingQuit = PendingQuit::None;
-                return false;
-            }
-            discardQuitConfirmed = true;
-        }
-
-        if (selectedSegmentationAutosave->isWriteInProgress()) {
-            pendingQuit = requestedQuit;
-            statusBar()->showMessage(tr("Finishing segmentation recovery save..."));
-            return false;
-        }
-        const bool recoveriesDiscarded =
-            selectedSegmentationAutosave->discardUnsavedRecoveries();
-        if (!recoveriesDiscarded) {
+    if (!quitApproved && !discardNotesQuitConfirmed
+        && noteStore != nullptr && noteStore->isDirty()) {
+        if (!confirmDiscardUnsavedNotes(tr("quitting"))) {
             pendingQuit = PendingQuit::None;
             discardQuitConfirmed = false;
+            return false;
+        }
+        discardNotesQuitConfirmed = noteStore->isDirty();
+    }
+
+    const bool hasUnsavedSegs = selectedSegmentationAutosave != nullptr
+        && selectedSegmentationAutosave->hasUnsavedSegmentations();
+    if (!quitApproved && hasUnsavedSegs && !discardQuitConfirmed) {
+        QMessageBox confirmation(this);
+        confirmation.setIcon(QMessageBox::Warning);
+        confirmation.setWindowTitle(tr("Unsaved Segmentations"));
+        confirmation.setText(
+            tr("One or more segmentations have unsaved changes."));
+        confirmation.setInformativeText(
+            selectedSegmentationAutosave->hasUnsavedRecovery()
+                ? tr("Discarding them will also delete their recovery files.")
+                : tr("Discarding them will permanently lose the unsaved changes."));
+        auto *discardButton = confirmation.addButton(
+            tr("Discard and Quit"), QMessageBox::DestructiveRole);
+        auto *cancelButton = confirmation.addButton(QMessageBox::Cancel);
+        confirmation.setDefaultButton(cancelButton);
+        confirmation.setEscapeButton(cancelButton);
+        confirmation.exec();
+        if (confirmation.clickedButton() != discardButton) {
+            pendingQuit = PendingQuit::None;
+            discardNotesQuitConfirmed = false;
+            return false;
+        }
+        discardQuitConfirmed = true;
+    }
+
+    if (selectedSegmentationAutosave != nullptr
+        && selectedSegmentationAutosave->isWriteInProgress()) {
+        pendingQuit = requestedQuit;
+        statusBar()->showMessage(tr("Finishing segmentation recovery save..."));
+        return false;
+    }
+
+    if (!quitApproved) {
+        if (discardNotesQuitConfirmed && noteStore != nullptr && noteStore->hasUnsavedRecovery()) {
+            if (!noteStore->discardRecoveryFile()) {
+                pendingQuit = PendingQuit::None;
+                discardQuitConfirmed = false;
+                discardNotesQuitConfirmed = false;
+                QMessageBox::warning(
+                    this,
+                    tr("Could Not Delete Recovery"),
+                    tr("The notes recovery file could not be deleted. "
+                       "The application will remain open to preserve it."));
+                return false;
+            }
+        }
+        if (hasUnsavedSegs && !selectedSegmentationAutosave->discardUnsavedRecoveries()) {
+            pendingQuit = PendingQuit::None;
+            discardQuitConfirmed = false;
+            discardNotesQuitConfirmed = false;
+            if (noteStore != nullptr && noteStore->isDirty()) {
+                noteStore->refreshRecovery();
+            }
             QMessageBox::warning(
                 this,
                 tr("Could Not Delete Recovery"),
@@ -766,15 +856,6 @@ bool MainWindow::confirmOrDeferQuit(PendingQuit requestedQuit) {
             return false;
         }
         quitApproved = true;
-    } else if (!quitApproved) {
-        quitApproved = true;
-    }
-
-    if (selectedSegmentationAutosave != nullptr
-        && selectedSegmentationAutosave->isWriteInProgress()) {
-        pendingQuit = requestedQuit;
-        statusBar()->showMessage(tr("Finishing segmentation recovery save..."));
-        return false;
     }
 
     pendingQuit = PendingQuit::None;
@@ -1341,6 +1422,351 @@ void MainWindow::showSegmentTable() {
     segmentTableDialog->activateWindow();
 }
 
+void MainWindow::showNotesDialog() {
+    if (!noteListDialog) {
+        noteListDialog = new segment_puzzler::notes::NoteListDialog(noteStore, this);
+        noteListDialog->setAttribute(Qt::WA_DeleteOnClose);
+        noteListDialog->setMarkdownHeaderProvider([this]() { return buildNoteMarkdownHeader(); });
+        noteListDialog->addAction(openHotkeysAction);
+        noteListDialog->addAction(toggleShowNotePinsAction);
+        noteListDialog->setShowNotesChecked(toggleShowNotePinsAction->isChecked());
+        connect(toggleShowNotePinsAction, &QAction::toggled,
+                noteListDialog, &segment_puzzler::notes::NoteListDialog::setShowNotesChecked);
+        connect(noteListDialog, &segment_puzzler::notes::NoteListDialog::noteSelected,
+                this, [this](const QString &noteId) {
+                    if (selectedNoteId != noteId) {
+                        selectedNoteId = noteId;
+                        syncNotePinsToViewer();
+                    }
+                });
+        connect(noteListDialog, &segment_puzzler::notes::NoteListDialog::noteActivated,
+                this, &MainWindow::jumpToNote);
+        connect(noteListDialog, &segment_puzzler::notes::NoteListDialog::showNotesToggled,
+                toggleShowNotePinsAction, &QAction::setChecked);
+        connect(noteListDialog, &segment_puzzler::notes::NoteListDialog::loadRequested,
+                this, [this]() { loadNotes(); });
+        connect(noteListDialog, &segment_puzzler::notes::NoteListDialog::saveRequested,
+                this, [this]() { saveNotes(); });
+        connect(noteListDialog, &segment_puzzler::notes::NoteListDialog::statusMessageRequested,
+                this, &MainWindow::receiveStatusMessage);
+        if (!selectedNoteId.isEmpty()) {
+            noteListDialog->selectNoteById(selectedNoteId);
+        }
+    }
+    noteListDialog->show();
+    noteListDialog->raise();
+    noteListDialog->activateWindow();
+}
+
+void MainWindow::handleNotePlacementRequested(int localX, int localY, int localZ) {
+    using namespace segment_puzzler::notes;
+    if (noteStore == nullptr || mySignalControl == nullptr || myOrthowindow == nullptr) {
+        return;
+    }
+    if (taskRunner != nullptr && taskRunner->isBusy()) {
+        return;
+    }
+
+    const VoxelCoord cropOffset = mySignalControl->referenceCropOffset();
+    const VoxelCoord fullVoxel = localToFullVoxel({localX, localY, localZ}, cropOffset);
+    const NoteLabels sampledLabels = mySignalControl->sampleNoteLabelsAtLocalVoxel(localX, localY, localZ);
+
+    QString labelText = tr("Note at (%1, %2, %3):")
+                            .arg(fullVoxel[0])
+                            .arg(fullVoxel[1])
+                            .arg(fullVoxel[2]);
+    if (sampledLabels.segmentation.has_value()) {
+        labelText += tr("  [label %1]").arg(*sampledLabels.segmentation);
+    }
+
+    const auto enteredText = promptForNoteText(
+        this,
+        tr("Add Note"),
+        labelText,
+        {},
+        true);
+    if (!enteredText.has_value()) {
+        return;
+    }
+
+    const QString text = enteredText->trimmed();
+    if (text.isEmpty()) {
+        statusBar()->showMessage(tr("Empty note discarded."), 2500);
+        return;
+    }
+
+    NoteEntry entry;
+    entry.text = text;
+    entry.voxel = fullVoxel;
+    entry.referenceSource = mySignalControl->referenceSourcePath();
+    entry.labelsAtVoxel = sampledLabels;
+    entry.layers = mySignalControl->captureNoteLayers();
+
+    const QString newId = noteStore->addNote(std::move(entry));
+    if (noteListDialog) {
+        noteListDialog->selectNoteById(newId);
+    }
+    // Keep the new pin highlighted even when the table filter hides its row.
+    if (selectedNoteId != newId) {
+        selectedNoteId = newId;
+        syncNotePinsToViewer();
+    }
+    statusBar()->showMessage(
+        tr("Added note %1 at (%2, %3, %4).")
+            .arg(newId)
+            .arg(fullVoxel[0])
+            .arg(fullVoxel[1])
+            .arg(fullVoxel[2]),
+        4000);
+}
+
+void MainWindow::jumpToNote(const QString &noteId, bool restoreLayers) {
+    using namespace segment_puzzler::notes;
+    if (noteStore == nullptr || mySignalControl == nullptr || myOrthowindow == nullptr) {
+        return;
+    }
+    if (taskRunner != nullptr && taskRunner->isBusy()) {
+        statusBar()->showMessage(tr("Cannot jump to note while a task is running."), 3000);
+        return;
+    }
+
+    const NoteEntry *note = noteStore->findById(noteId);
+    if (note == nullptr) {
+        return;
+    }
+
+    const VoxelCoord cropOffset = mySignalControl->referenceCropOffset();
+    const auto localOpt = fullToLocalVoxel(note->voxel, cropOffset, currentLocalVolumeDims());
+    if (!localOpt.has_value()) {
+        statusBar()->showMessage(
+            tr("Note %1 at (%2, %3, %4) is outside the currently loaded volume.")
+                .arg(note->id)
+                .arg(note->voxel[0])
+                .arg(note->voxel[1])
+                .arg(note->voxel[2]),
+            5000);
+        return;
+    }
+
+    SignalControl::NoteLayerRestoreResult restoreResult;
+    if (restoreLayers && !note->layers.empty()) {
+        restoreResult = mySignalControl->restoreNoteLayers(note->layers, noteStore->baseDirectory());
+    }
+
+    const VoxelCoord &local = *localOpt;
+    if (!myOrthowindow->navigateToXYZ(
+            static_cast<int>(local[0]),
+            static_cast<int>(local[1]),
+            static_cast<int>(local[2]),
+            true)) {
+        statusBar()->showMessage(
+            tr("Could not navigate to note %1.").arg(note->id), 4000);
+        return;
+    }
+
+    selectedNoteId = note->id;
+    syncNotePinsToViewer();
+
+    QStringList warnings;
+    if (!restoreResult.missingLayers.isEmpty()) {
+        warnings << tr("missing: %1").arg(restoreResult.missingLayers.join(QStringLiteral(", ")));
+    }
+    if (!restoreResult.ambiguousLayers.isEmpty()) {
+        warnings << tr("ambiguous: %1").arg(restoreResult.ambiguousLayers.join(QStringLiteral(", ")));
+    }
+    if (!warnings.isEmpty()) {
+        statusBar()->showMessage(
+            tr("Jumped to note %1 (%2).").arg(note->id, warnings.join(QStringLiteral("; "))),
+            6000);
+    } else {
+        statusBar()->showMessage(
+            tr("Jumped to note %1 at (%2, %3, %4).")
+                .arg(note->id)
+                .arg(note->voxel[0])
+                .arg(note->voxel[1])
+                .arg(note->voxel[2]),
+            3000);
+    }
+}
+
+segment_puzzler::notes::VoxelCoord MainWindow::currentLocalVolumeDims() const {
+    if (myOrthowindow == nullptr || myOrthowindow->xy == nullptr) {
+        return {0, 0, 0};
+    }
+    return {
+        static_cast<std::int64_t>(myOrthowindow->xy->getDimX()),
+        static_cast<std::int64_t>(myOrthowindow->xy->getDimY()),
+        static_cast<std::int64_t>(myOrthowindow->xy->getDimZ())
+    };
+}
+
+segment_puzzler::notes::NoteMarkdownHeader MainWindow::buildNoteMarkdownHeader() const {
+    segment_puzzler::notes::NoteMarkdownHeader header;
+    if (noteStore != nullptr) {
+        header.notesFilePath = noteStore->filePath();
+    }
+    if (mySignalControl != nullptr) {
+        header.openLayers = mySignalControl->captureNoteLayers();
+        header.cropOffset = mySignalControl->referenceCropOffset();
+    }
+    header.volumeDims = currentLocalVolumeDims();
+    return header;
+}
+
+void MainWindow::syncNotePinsToViewer() {
+    using namespace segment_puzzler::notes;
+    if (myOrthowindow == nullptr || mySignalControl == nullptr || noteStore == nullptr) {
+        return;
+    }
+
+    const VoxelCoord cropOffset = mySignalControl->referenceCropOffset();
+    const VoxelCoord localDims = currentLocalVolumeDims();
+
+    std::vector<NotePinOverlay> pins;
+    std::optional<NotePinOverlay> selectedPin;
+    pins.reserve(noteStore->notes().size());
+    for (const auto &note : noteStore->notes()) {
+        const auto localOpt = fullToLocalVoxel(note.voxel, cropOffset, localDims);
+        if (!localOpt.has_value()) {
+            continue;
+        }
+        NotePinOverlay pin;
+        pin.id = note.id;
+        pin.x = static_cast<int>((*localOpt)[0]);
+        pin.y = static_cast<int>((*localOpt)[1]);
+        pin.z = static_cast<int>((*localOpt)[2]);
+        pin.text = note.text;
+        pin.fullVoxelLabel = QStringLiteral("(%1, %2, %3)")
+                                 .arg(note.voxel[0])
+                                 .arg(note.voxel[1])
+                                 .arg(note.voxel[2]);
+        pin.selected = (note.id == selectedNoteId);
+        if (pin.selected) {
+            selectedPin = std::move(pin);
+        } else {
+            pins.push_back(std::move(pin));
+        }
+    }
+    // Keep selected pin last so it renders on top and wins tooltip hit-testing.
+    if (selectedPin.has_value()) {
+        pins.push_back(std::move(*selectedPin));
+    }
+    myOrthowindow->setNotePins(pins);
+}
+
+bool MainWindow::confirmDiscardUnsavedNotes(const QString &actionDescription) {
+    if (noteStore == nullptr || !noteStore->isDirty()) {
+        return true;
+    }
+    QMessageBox confirmation(this);
+    confirmation.setIcon(QMessageBox::Warning);
+    confirmation.setWindowTitle(tr("Unsaved Notes"));
+    confirmation.setText(tr("You have unsaved notes."));
+    confirmation.setInformativeText(
+        noteStore->hasUnsavedRecovery()
+            ? tr("Save them before %1, or discard changes? Discarding them will also delete their recovery file.")
+                  .arg(actionDescription)
+            : tr("Save them before %1, or discard changes?").arg(actionDescription));
+    auto *saveButton = confirmation.addButton(tr("Save..."), QMessageBox::AcceptRole);
+    auto *discardButton = confirmation.addButton(tr("Discard"), QMessageBox::DestructiveRole);
+    auto *cancelButton = confirmation.addButton(QMessageBox::Cancel);
+    confirmation.setDefaultButton(saveButton);
+    confirmation.setEscapeButton(cancelButton);
+    confirmation.exec();
+    if (confirmation.clickedButton() == saveButton) {
+        return saveNotes();
+    }
+    return confirmation.clickedButton() == discardButton;
+}
+
+bool MainWindow::saveNotes() {
+    if (noteStore == nullptr) {
+        return false;
+    }
+    QSettings settings;
+    QString initialPath = noteStore->filePath();
+    if (initialPath.isEmpty()) {
+        const QString sourceBasedPath = export_path_utils::suggestedExportPath(
+            settings.value(QStringLiteral("default_save_dir")).toString(),
+            {mySignalControl->referenceSourcePath(), graphBase->lastLoadedSourcePath},
+            QString(),
+            QStringLiteral("SegmentPuzzler"),
+            QStringLiteral("_notes.json"));
+        initialPath = export_path_utils::withSessionExportDirectory(
+            sourceBasedPath, graphBase->lastExportPathThisSession);
+    }
+
+    QFileDialog dialog(this, tr("Save Notes"), initialPath,
+                       tr("SegmentPuzzler Notes (*.json);;All Files (*)"));
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setDefaultSuffix(QStringLiteral("json"));
+    if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) {
+        return false;
+    }
+    const QString path = dialog.selectedFiles().front();
+
+    QString error;
+    if (!noteStore->saveToFile(path, &error)) {
+        QMessageBox::critical(this, tr("Save Notes Failed"),
+                              tr("Could not save notes to %1:\n%2").arg(path, error));
+        return false;
+    }
+    settings.setValue(QStringLiteral("default_save_dir"), QFileInfo(path).absoluteFilePath());
+    discardNotesQuitConfirmed = false;
+    statusBar()->showMessage(
+        tr("Saved %1 note(s) to %2.").arg(noteStore->count()).arg(QFileInfo(path).fileName()),
+        4000);
+    return true;
+}
+
+bool MainWindow::loadNotes() {
+    if (noteStore == nullptr) {
+        return false;
+    }
+    if (!confirmDiscardUnsavedNotes(tr("loading another notes file"))) {
+        return false;
+    }
+
+    QSettings settings;
+    QString initialDir;
+    for (const QString &candidate : {noteStore->filePath(),
+                                     mySignalControl->referenceSourcePath(),
+                                     graphBase->lastLoadedSourcePath,
+                                     settings.value(QStringLiteral("default_load_dir")).toString(),
+                                     settings.value(QStringLiteral("default_save_dir")).toString()}) {
+        initialDir = export_path_utils::directoryFromStoredPath(candidate);
+        if (!initialDir.isEmpty()) {
+            break;
+        }
+    }
+
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        tr("Load Notes"),
+        initialDir,
+        tr("SegmentPuzzler Notes (*.json);;All Files (*)"));
+    if (path.isEmpty()) {
+        return false;
+    }
+
+    QString error;
+    if (!noteStore->loadFromFile(path, &error)) {
+        QMessageBox::critical(this, tr("Load Notes Failed"),
+                              tr("Could not load notes from %1:\n%2").arg(path, error));
+        return false;
+    }
+    discardNotesQuitConfirmed = false;
+    selectedNoteId.clear();
+    if (noteListDialog) {
+        noteListDialog->selectNoteById(QString());
+    }
+    syncNotePinsToViewer();
+    statusBar()->showMessage(
+        tr("Loaded %1 note(s) from %2.").arg(noteStore->count()).arg(QFileInfo(path).fileName()),
+        4000);
+    return true;
+}
+
 void MainWindow::showLayerRenderOrder() {
     if (myOrthowindow == nullptr || myOrthowindow->isBusy()) {
         return;
@@ -1409,7 +1835,7 @@ void MainWindow::showRecoverySettings() {
 
     auto *layout = new QVBoxLayout(&dialog);
     auto *enabledCheckBox = new QCheckBox(
-        tr("Automatically save selected segmentation"), &dialog);
+        tr("Automatically save selected segmentation and notes"), &dialog);
     enabledCheckBox->setChecked(current.enabled);
     layout->addWidget(enabledCheckBox);
 
@@ -1419,7 +1845,7 @@ void MainWindow::showRecoverySettings() {
     intervalSpinBox->setValue(current.intervalMinutes);
     intervalSpinBox->setSuffix(tr(" min"));
     intervalSpinBox->setEnabled(current.enabled);
-    form->addRow(tr("Save interval:"), intervalSpinBox);
+    form->addRow(tr("Segmentation save interval:"), intervalSpinBox);
     layout->addLayout(form);
 
     auto *buttons = new QDialogButtonBox(
@@ -1437,6 +1863,9 @@ void MainWindow::showRecoverySettings() {
     requested.enabled = enabledCheckBox->isChecked();
     requested.intervalMinutes = intervalSpinBox->value();
     selectedSegmentationAutosave->applySettings(requested);
+    if (noteStore != nullptr) {
+        noteStore->setRecoveryEnabled(requested.enabled);
+    }
 }
 
 void MainWindow::showCitation() {
@@ -1482,11 +1911,22 @@ void MainWindow::showHotkeys() {
         {tr("Command/Ctrl + Click"), tr("Center all orthogonal views on the clicked point.")},
         {tr("Middle Drag"), tr("Pan the current view.")},
         {tr("+ / −"), tr("Zoom all linked views in or out.")},
-        {tr("Hold Space"), tr("Temporarily show only loaded source images and hide slice indicators.")},
-        {tr("Hold A"), tr("Temporarily hide loaded source images and slice indicators while keeping annotations and overlays.")},
+        {tr("Hold Space"), tr("Show only source images. Hide slice indicators and note pins.")},
+        {tr("Hold A"), tr("Show annotations and overlays. Hide source images, slice indicators and note pins.")},
         {tr("↑ / ↓"), tr("Move one slice up or down in the stack.")},
         {tr("F9"), tr("Go to explicit X, Y, Z coordinates.")},
         {tr("F10"), tr("Go to a label ID in the selected segmentation.")}
+    });
+    addSection(tr("Notes"), {
+        {tr("T + Left Click"), tr("Add a note at the clicked voxel with the current layers and LUTs.")},
+        {tr("Enter / Shift + Enter"), tr("In the note editor, accept the text or insert a new line.")},
+        {tr("F5"), tr("Show or hide note pins and labels in all slice views.")},
+        {tr("F6"), tr("Open the Notes table. Select a single note to jump to its location.")},
+        {tr("Command/Ctrl + Click"), tr("In the Notes table, add or remove a row from the selection.")},
+        {tr("Shift + Click"), tr("Select a range of notes.")},
+        {QKeySequence(QKeySequence::SelectAll).toString(QKeySequence::NativeText), tr("Select all visible rows in the Notes table.")},
+        {QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText), tr("Copy selected rows as Markdown. Copy All includes every visible row.")},
+        {tr("Esc"), tr("In the Notes table, clear the selection. With no selection, close the window.")}
     });
     addSection(tr("Segmentation Editing"), {
         {tr("D + Click"), tr("Delete the segmentation label under the cursor.")},

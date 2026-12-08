@@ -8,11 +8,22 @@
 #include "src/viewers/Segment3DViewerDialog.h"
 
 #include <functional>
+#include <vector>
 #include <QtGlobal>
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 class QEnterEvent;
 #endif
+
+struct NotePinOverlay {
+    QString id;
+    int x = 0;
+    int y = 0;
+    int z = 0;
+    QString text;
+    QString fullVoxelLabel;
+    bool selected = false;
+};
 
 class AnnotationSliceViewer : public SliceViewer {
 Q_OBJECT
@@ -41,6 +52,10 @@ public:
     void setDeleteSelectedSegmentationLabelHandler(
         DeleteSelectedSegmentationLabelHandler handler);
     void setAnnotationSelection(dataType::SegmentIdType label, const QColor &color);
+    void setNotesEnabled(bool enabled);
+    bool isNotesEnabled() const { return notesEnabled; }
+    void setNotePins(std::vector<NotePinOverlay> pins);
+    void setNotesVisible(bool visible);
     bool show3DSplitViewForLabel(dataType::SegmentIdType labelId,
                                  int launchSliceAxis = -1,
                                  const Roi &cachedBounds = {},
@@ -48,6 +63,9 @@ public:
 
     itk::Image<unsigned char, 3>::Pointer pThresholdedBoundaries;
     itkSignalBase * pThresholdedBoundariesSignal;
+
+signals:
+    void notePlacementRequested(int localX, int localY, int localZ);
 
 
 public slots:
@@ -88,6 +106,8 @@ public slots:
 
 
 protected:
+    bool event(QEvent *event) override;
+
     void paintEvent(QPaintEvent *event) override;
 
     void keyPressEvent(QKeyEvent *event) override;
@@ -155,6 +175,13 @@ private:
 
     void drawPoint(QPoint point);
     void drawBrushPreview(QPainter &painter) const;
+    bool shouldShowNotePins() const;
+    void drawNotePins(QPainter &painter) const;
+    const NotePinOverlay *hitTestNotePin(const QPoint &widgetPos, QRect *hitRectOut = nullptr) const;
+
+    bool notesEnabled = false;
+    bool notesVisible = true;
+    std::vector<NotePinOverlay> notePins;
 
     QRubberBand *ROISelectionRubberBand;
 

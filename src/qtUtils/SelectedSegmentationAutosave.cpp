@@ -1,14 +1,11 @@
 #include "src/viewers/VolumeRegionIO.h"
 #include "SelectedSegmentationAutosave.h"
 
-#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QSettings>
-#include <QStandardPaths>
-#include <QUuid>
 #include <QWidget>
 
 #include <itkExceptionObject.h>
@@ -236,57 +233,14 @@ bool SelectedSegmentationAutosave::createRecoveryGenerationPath(
     QString &path,
     QString &error) const
 {
-    const QString preferredPath = state.persistedPath;
-    QString recoveryDirectoryPath;
-    if (!preferredPath.trimmed().isEmpty()) {
-        const QDir preferredDirectory = QFileInfo(preferredPath).absoluteDir();
-        const QFileInfo preferredDirectoryInfo(preferredDirectory.absolutePath());
-        if (preferredDirectory.exists() && preferredDirectoryInfo.isDir()
-            && preferredDirectoryInfo.isWritable()) {
-            recoveryDirectoryPath = preferredDirectory.absolutePath();
-        }
-    }
-
-    if (recoveryDirectoryPath.isEmpty()) {
-        const QString applicationDataPath =
-            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        if (applicationDataPath.trimmed().isEmpty()) {
-            error = tr("No writable application data directory is available.");
-            return false;
-        }
-        QDir applicationDataDirectory(applicationDataPath);
-        if (!applicationDataDirectory.mkpath(QStringLiteral("recovery"))) {
-            error = tr("Could not create the recovery directory: %1")
-                        .arg(applicationDataDirectory.filePath(QStringLiteral("recovery")));
-            return false;
-        }
-        recoveryDirectoryPath =
-            applicationDataDirectory.filePath(QStringLiteral("recovery"));
-        const QDir recoveryDirectory(recoveryDirectoryPath);
-        const QFileInfo fallbackInfo(recoveryDirectory.absolutePath());
-        if (!fallbackInfo.isDir() || !fallbackInfo.isWritable()) {
-            error = tr("The recovery directory is not writable: %1")
-                        .arg(recoveryDirectory.absolutePath());
-            return false;
-        }
-    }
-
-    QString segmentationName = state.name;
-    if (segmentationName.trimmed().isEmpty() && !preferredPath.trimmed().isEmpty()) {
-        segmentationName = export_path_utils::sourceStem(preferredPath);
-    }
-    QString fileNameStem = export_path_utils::sanitizedFileNameStem(segmentationName);
-    fileNameStem = export_path_utils::sanitizedFileNameStem(fileNameStem.left(120));
-    if (fileNameStem.isEmpty()) {
-        fileNameStem = QStringLiteral("selected-segmentation");
-    }
-    const QString timestamp = QDateTime::currentDateTime().toString(
-        QStringLiteral("yyyyMMdd-HHmmss-zzz"));
-    const QString generation = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    path = QDir(recoveryDirectoryPath).filePath(
-        QStringLiteral("%1-recovery-%2-%3.nrrd")
-            .arg(fileNameStem, timestamp, generation));
-    return true;
+    return export_path_utils::createRecoveryFilePath(
+        state.persistedPath,
+        state.name,
+        QStringLiteral("selected-segmentation"),
+        QStringLiteral("recovery"),
+        QStringLiteral(".nrrd"),
+        path,
+        error);
 }
 
 void SelectedSegmentationAutosave::requestAutosave() {

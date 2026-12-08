@@ -150,7 +150,8 @@ bool toolWorksWithoutWorkingSegments(SliceViewer::ToolMode tool) {
            tool == SliceViewer::ToolMode::Delete ||
            tool == SliceViewer::ToolMode::SelectColor ||
            tool == SliceViewer::ToolMode::Fill ||
-           tool == SliceViewer::ToolMode::Open;
+           tool == SliceViewer::ToolMode::Open ||
+           tool == SliceViewer::ToolMode::AddNote;
 }
 
 std::optional<SliceViewer::ToolMode> transientToolModeForKey(int key) {
@@ -185,6 +186,8 @@ std::optional<SliceViewer::ToolMode> transientToolModeForKey(int key) {
             return SliceViewer::ToolMode::View3DSplit;
         case Qt::Key_M:
             return SliceViewer::ToolMode::View3D;
+        case Qt::Key_T:
+            return SliceViewer::ToolMode::AddNote;
         default:
             return std::nullopt;
     }
@@ -247,10 +250,7 @@ void navigateOrthoViewerToIndex(OrthoViewer *orthoViewer,
         return;
     }
 
-    if (orthoViewer->xy->isSliceIndexValid(index[2])) orthoViewer->xy->setSliceIndex(index[2]);
-    if (orthoViewer->xz->isSliceIndexValid(index[1])) orthoViewer->xz->setSliceIndex(index[1]);
-    if (orthoViewer->zy->isSliceIndexValid(index[0])) orthoViewer->zy->setSliceIndex(index[0]);
-    orthoViewer->centerViewportsToXYZImageSpace(index[0], index[1], index[2]);
+    orthoViewer->navigateToXYZ(index[0], index[1], index[2], false);
 }
 
 void navigateOrthoViewerToLabel(OrthoViewer *orthoViewer,
@@ -435,6 +435,7 @@ void AnnotationSliceViewer::paintEvent(QPaintEvent *event) {
         }
     }
 
+    drawNotePins(painter);
     drawBrushPreview(painter);
 
     const QString planeName = sliceAxis == 0 ? "YZ" : (sliceAxis == 1 ? "XZ" : "XY");
@@ -461,6 +462,203 @@ void AnnotationSliceViewer::paintEvent(QPaintEvent *event) {
                          .arg(QDateTime::currentMSecsSinceEpoch() - startedAtMs));
     }
 
+}
+
+void AnnotationSliceViewer::setNotesEnabled(bool enabled) {
+    notesEnabled = enabled;
+}
+
+void AnnotationSliceViewer::setNotePins(std::vector<NotePinOverlay> pins) {
+    notePins = std::move(pins);
+    update();
+}
+
+void AnnotationSliceViewer::setNotesVisible(bool visible) {
+    if (notesVisible == visible) {
+        return;
+    }
+    notesVisible = visible;
+    update();
+}
+
+namespace {
+
+struct NotePinVisual {
+    QPointF center;
+    QRectF badgeRect;
+    QString badgeText;
+};
+
+QFont noteBadgeFont(const QWidget *widget) {
+    QFont font = widget->font();
+    font.setPointSizeF(std::max(8.5, font.pointSizeF() - 1.0));
+    font.setWeight(QFont::Medium);
+    return font;
+}
+
+std::optional<NotePinVisual> layoutNotePin(const AnnotationSliceViewer *viewer,
+                                           int sliceAxis,
+                                           int sliceIndex,
+                                           const QFontMetrics &fm,
+                                           const NotePinOverlay &pin) {
+    int pinSliceIdx = -1;
+    double sliceX = 0.0;
+    double sliceY = 0.0;
+    switch (sliceAxis) {
+        case 0: // ZY
+            pinSliceIdx = pin.x;
+            sliceX = pin.z;
+            sliceY = pin.y;
+            break;
+        case 1: // XZ
+            pinSliceIdx = pin.y;
+            sliceX = pin.x;
+            sliceY = pin.z;
+            break;
+        case 2: // XY
+            pinSliceIdx = pin.z;
+            sliceX = pin.x;
+            sliceY = pin.y;
+            break;
+        default:
+            return std::nullopt;
+    }
+    if (pinSliceIdx != sliceIndex) {
+        return std::nullopt;
+    }
+
+    const QPointF center = viewer->widgetPositionForSlicePixel(sliceX, sliceY);
+    const QString firstLine = pin.text.trimmed().section(QLatin1Char('\n'), 0, 0).trimmed();
+    const QString rawLabel = firstLine.isEmpty()
+        ? pin.id
+        : QStringLiteral("%1: %2").arg(pin.id, firstLine);
+
+    constexpr int maxTextWidth = 170;
+    const QString elided = fm.elidedText(rawLabel, Qt::ElideRight, maxTextWidth);
+
+    constexpr qreal padX = 6.0;
+    constexpr qreal padY = 3.0;
+    const qreal badgeW = fm.horizontalAdvance(elided) + padX * 2.0;
+    const qreal badgeH = fm.height() + padY * 2.0;
+
+    qreal bx = center.x() + 10.0;
+    qreal by = center.y() - badgeH * 0.5;
+    const QRect bounds = viewer->rect();
+    if (bx + badgeW > bounds.right() - 2.0) {
+        bx = center.x() - 10.0 - badgeW;
+    }
+    bx = std::clamp(bx, static_cast<qreal>(bounds.left() + 2),
+                    std::max(static_cast<qreal>(bounds.left() + 2), bounds.right() - badgeW - 2.0));
+    by = std::clamp(by, static_cast<qreal>(bounds.top() + 2),
+                    std::max(static_cast<qreal>(bounds.top() + 2), bounds.bottom() - badgeH - 2.0));
+
+    return NotePinVisual{center, QRectF(bx, by, badgeW, badgeH), elided};
+}
+
+} // namespace
+
+bool AnnotationSliceViewer::shouldShowNotePins() const {
+    return notesVisible && !isImageOnlyMode() && !isOverlayOnlyMode() && !notePins.empty()
+        && getCurrentSliceWidth() > 0 && getCurrentSliceHeight() > 0;
+}
+
+const NotePinOverlay *AnnotationSliceViewer::hitTestNotePin(const QPoint &widgetPos,
+                                                            QRect *hitRectOut) const {
+    if (!shouldShowNotePins()) {
+        return nullptr;
+    }
+    constexpr qreal pinHitRadius = 10.0;
+    constexpr qreal pinHitRadiusSq = pinHitRadius * pinHitRadius;
+    const QPointF pos(widgetPos);
+    const QFontMetrics fm(noteBadgeFont(this));
+    // Check in reverse draw order so topmost pin wins.
+    for (auto it = notePins.rbegin(); it != notePins.rend(); ++it) {
+        const auto visual = layoutNotePin(this, sliceAxis, sliceIndex, fm, *it);
+        if (!visual.has_value()) {
+            continue;
+        }
+        const QPointF delta = pos - visual->center;
+        const qreal distSq = delta.x() * delta.x() + delta.y() * delta.y();
+        if (distSq <= pinHitRadiusSq || visual->badgeRect.contains(pos)) {
+            if (hitRectOut != nullptr) {
+                const QRectF pinBox(visual->center.x() - pinHitRadius,
+                                    visual->center.y() - pinHitRadius,
+                                    pinHitRadius * 2.0,
+                                    pinHitRadius * 2.0);
+                *hitRectOut = pinBox.united(visual->badgeRect).toAlignedRect();
+            }
+            return &(*it);
+        }
+    }
+    return nullptr;
+}
+
+bool AnnotationSliceViewer::event(QEvent *event) {
+    if (event->type() == QEvent::ToolTip) {
+        const auto *helpEvent = static_cast<QHelpEvent *>(event);
+        QRect hitRect;
+        if (const NotePinOverlay *pin = hitTestNotePin(helpEvent->pos(), &hitRect); pin != nullptr) {
+            const QString header = pin->fullVoxelLabel.isEmpty()
+                ? QStringLiteral("%1 (%2, %3, %4)").arg(pin->id).arg(pin->x).arg(pin->y).arg(pin->z)
+                : QStringLiteral("%1 %2").arg(pin->id, pin->fullVoxelLabel);
+            const QString tip = pin->text.trimmed().isEmpty()
+                ? header
+                : QStringLiteral("%1\n%2").arg(header, pin->text.trimmed());
+            QToolTip::showText(helpEvent->globalPos(), tip, this, hitRect);
+            return true;
+        }
+        QToolTip::hideText();
+    }
+    return SliceViewer::event(event);
+}
+
+void AnnotationSliceViewer::drawNotePins(QPainter &painter) const {
+    if (!shouldShowNotePins()) {
+        return;
+    }
+
+    const QFont badgeFont = noteBadgeFont(this);
+    const QFontMetrics fm(badgeFont);
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setFont(badgeFont);
+
+    for (const auto &pin : notePins) {
+        const auto visual = layoutNotePin(this, sliceAxis, sliceIndex, fm, pin);
+        if (!visual.has_value()) {
+            continue;
+        }
+
+        const QColor accent = pin.selected ? QColor(79, 195, 247) : QColor(245, 166, 35);
+
+        // Short leader line between pin center and badge edge.
+        const qreal edgeX = visual->badgeRect.left() >= visual->center.x()
+            ? visual->badgeRect.left()
+            : visual->badgeRect.right();
+        const QPointF anchor(edgeX, visual->badgeRect.center().y());
+        painter.setPen(QPen(QColor(0, 0, 0, 170), 2.2));
+        painter.drawLine(visual->center, anchor);
+        painter.setPen(QPen(accent, 1.2));
+        painter.drawLine(visual->center, anchor);
+
+        // Pin marker (high-contrast dark halo + bright accent dot).
+        painter.setPen(QPen(QColor(15, 17, 20, 230), 2.0));
+        painter.setBrush(accent);
+        painter.drawEllipse(visual->center, 4.5, 4.5);
+
+        // Compact 1-line text pill.
+        painter.setPen(QPen(accent, pin.selected ? 1.5 : 1.0));
+        painter.setBrush(QColor(20, 22, 26, 205));
+        painter.drawRoundedRect(visual->badgeRect, 4.0, 4.0);
+
+        painter.setPen(QColor(245, 247, 250));
+        painter.drawText(visual->badgeRect.adjusted(6.0, 0.0, -6.0, 0.0),
+                         Qt::AlignVCenter | Qt::AlignLeft,
+                         visual->badgeText);
+    }
+
+    painter.restore();
 }
 
 void AnnotationSliceViewer::drawBrushPreview(QPainter &painter) const {
@@ -676,6 +874,8 @@ void AnnotationSliceViewer::keyPressEvent(QKeyEvent *event) {
             orthoViewer()->flashShortcutLegendKey("n");
         }
         show3DAllLabelsView();
+    } else if (event->key() == Qt::Key_T && notesEnabled) {
+        setLinkedToolModeAndNotify(linkedViewerList, ToolMode::AddNote);
     }
 }
 
@@ -1453,6 +1653,20 @@ void AnnotationSliceViewer::mousePressEvent(QMouseEvent *event) {
     case ToolMode::View3DSplit:
         show3DSplitView(event->pos().x(), event->pos().y());
         setLinkedToolModeAndNotify(linkedViewerList, ToolMode::None);
+        break;
+    case ToolMode::AddNote:
+        if (notesEnabled && event->button() == Qt::LeftButton
+            && !signalList.empty() && getDimX() > 0 && getDimY() > 0 && getDimZ() > 0) {
+            int x = 0, y = 0, z = 0;
+            getXYZfromPixmapPos(event->pos().x(), event->pos().y(), x, y, z);
+            setLinkedToolModeAndNotify(linkedViewerList, ToolMode::None);
+            QMetaObject::invokeMethod(
+                this,
+                [this, x, y, z]() {
+                    emit notePlacementRequested(x, y, z);
+                },
+                Qt::QueuedConnection);
+        }
         break;
     }
 
