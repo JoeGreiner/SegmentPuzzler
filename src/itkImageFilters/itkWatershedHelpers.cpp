@@ -844,14 +844,11 @@ void filterSmallSegmentSeeds(itk::Image<unsigned int, 3>::Pointer &watershedIn,
     using ChangeLabelImageFilterType = itk::ChangeLabelImageFilter<SegmentType, SegmentType>;
     std::map<unsigned int, unsigned int> changeMap;
     const auto *labelMap = shapeFilter->GetOutput();
-    const auto labelCount = labelMap->GetNumberOfLabelObjects();
-    for (size_t i = 0; i < labelCount; ++i) {
-        const auto *labelObject = labelMap->GetNthLabelObject(i);
-        const auto labelValue = labelObject->GetLabel();
-        const auto labelVolume = labelObject->GetNumberOfPixels();
-
-        if (static_cast<double>(labelVolume) < volumeThreshold) {
-            changeMap[labelValue] = 0;
+    using LabelMapType = ShapeFilterType::OutputImageType;
+    for (LabelMapType::ConstIterator it(labelMap); !it.IsAtEnd(); ++it) {
+        const auto *labelObject = it.GetLabelObject();
+        if (static_cast<double>(labelObject->GetNumberOfPixels()) < volumeThreshold) {
+            changeMap[labelObject->GetLabel()] = 0;
         }
     }
     emitWatershedLog("Filtered " + std::to_string(changeMap.size()) + " seeds!");
