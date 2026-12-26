@@ -79,22 +79,6 @@ public slots:
     void runInsertSegmentationSegmentIntoInitialSegments(int posX, int posY);
 
 
-    void runOpenSegmentationLabel(int posX, int posY);
-
-    void runFillSegmentationLabel(int posX, int posY);
-
-    void runDilateSegmentationLabel(int posX, int posY);
-
-    void runErodeSegmentationLabel(int posX, int posY);
-
-    void openSegmentationLabel(int posX, int posY);
-
-    void fillSegmentationLabel(int posX, int posY);
-
-    void dilateSegmentationLabel(int posX, int posY);
-
-    void erodeSegmentationLabel(int posX, int posY);
-
     void setOpeningRadius(int radius);
     void setClosingRadius(int radius);
     void setDilationRadius(int radius);
@@ -186,6 +170,7 @@ private:
     QRubberBand *ROISelectionRubberBand;
 
     void getSegmentationLabelIdAtCursor(int x, int y);
+    void runMorphology(ToolMode tool, const QPoint &position);
     void setLinkedToolModeAndNotify(std::vector<SliceViewer *> &viewerList, ToolMode toolMode);
     void notifyOrthoViewerInteractionModeChanged();
     void showPrepared3DView(std::vector<std::pair<dataType::SegmentIdType, quint32>> labels,

@@ -10,17 +10,13 @@
 #include <cmath>
 #include <iostream>
 #include <optional>
-#include <itkRegionOfInterestImageFilter.h>
 #include <itkBinaryBallStructuringElement.h>
 #include <itkBinaryDilateImageFilter.h>
 #include <itkBinaryErodeImageFilter.h>
 #include <itkBinaryMorphologicalClosingImageFilter.h>
 #include <itkBinaryMorphologicalOpeningImageFilter.h>
-#include <itkBinaryThresholdImageFunction.h>
-#include <itkFloodFilledImageFunctionConditionalIterator.h>
 #include "AnnotationSliceViewer.h"
 #include "Segment3DViewerDialog.h"
-#include "itkImageRegionIteratorWithIndex.h"
 #include <unordered_set>
 #include "src/utils/AppLogger.h"
 #include "src/utils/ConnectedComponentLabelSplitter.h"
@@ -151,6 +147,8 @@ bool toolWorksWithoutWorkingSegments(SliceViewer::ToolMode tool) {
            tool == SliceViewer::ToolMode::SelectColor ||
            tool == SliceViewer::ToolMode::Fill ||
            tool == SliceViewer::ToolMode::Open ||
+           tool == SliceViewer::ToolMode::Dilate ||
+           tool == SliceViewer::ToolMode::Erode ||
            tool == SliceViewer::ToolMode::AddNote;
 }
 
@@ -198,28 +196,74 @@ bool isOneShotViewerCommandKey(int key) {
            || key == Qt::Key_N;
 }
 
-dataType::SegmentsImageType::RegionType paddedLabelRegion(
-    dataType::SegmentsStorage::Pointer image,
-    dataType::SegmentIdType label,
-    int padding) {
-    auto [fx, fy, fz, tx, ty, tz] = utils::calculateBoundingBoxForLabel(image, label);
-    const auto fullRegion = image->GetLargestPossibleRegion();
-    const auto fullIndex = fullRegion.GetIndex();
-    const auto fullSize = fullRegion.GetSize();
+bool applyMorphology(dataType::SegmentsStorage &segmentation,
+                     dataType::SegmentIdType label,
+                     dataType::SegmentIdType background,
+                     SliceViewer::ToolMode tool,
+                     int radius) {
+    using Tool = SliceViewer::ToolMode;
+    using Mask = itk::Image<unsigned char, dataType::Dimension>;
+    using Kernel = itk::BinaryBallStructuringElement<Mask::PixelType, dataType::Dimension>;
 
-    dataType::SegmentsImageType::IndexType roiIndex;
-    dataType::SegmentsImageType::SizeType roiSize;
-    roiIndex[0] = std::max<int>(fullIndex[0], fx - padding);
-    roiIndex[1] = std::max<int>(fullIndex[1], fy - padding);
-    roiIndex[2] = std::max<int>(fullIndex[2], fz - padding);
+    const auto stats = segmentation.labelStatistics(label);
+    if (!stats) return false;
+    auto roi = stats->bounds;
+    if (tool == Tool::Dilate || tool == Tool::Erode) {
+        roi.PadByRadius(radius);
+        roi.Crop(segmentation.GetLargestPossibleRegion());
+    }
 
-    const int maxX = std::min<int>(fullIndex[0] + static_cast<int>(fullSize[0]) - 1, tx + padding);
-    const int maxY = std::min<int>(fullIndex[1] + static_cast<int>(fullSize[1]) - 1, ty + padding);
-    const int maxZ = std::min<int>(fullIndex[2] + static_cast<int>(fullSize[2]) - 1, tz + padding);
-    roiSize[0] = std::max<dataType::SegmentsImageType::SizeType::SizeValueType>(1, maxX - roiIndex[0] + 1);
-    roiSize[1] = std::max<dataType::SegmentsImageType::SizeType::SizeValueType>(1, maxY - roiIndex[1] + 1);
-    roiSize[2] = std::max<dataType::SegmentsImageType::SizeType::SizeValueType>(1, maxZ - roiIndex[2] + 1);
-    return {roiIndex, roiSize};
+    // Keep the original labels for writeback. Zero can itself be an object ID.
+    auto region = segmentation.denseRegion(roi);
+    auto *labels = region->GetBufferPointer();
+    const auto count = roi.GetNumberOfPixels();
+    auto mask = Mask::New();
+    mask->SetRegions(roi);
+    mask->Allocate();
+    std::transform(labels, labels + count, mask->GetBufferPointer(),
+                   [label](auto value) { return value == label; });
+
+    Kernel kernel;
+    kernel.SetRadius(radius);
+    kernel.CreateStructuringElement();
+    const auto filterMask = [&](auto filter) -> Mask::Pointer {
+        filter->SetInput(mask);
+        filter->SetKernel(kernel);
+        filter->SetForegroundValue(1);
+        filter->Update();
+        return filter->GetOutput();
+    };
+
+    Mask::Pointer filtered;
+    switch (tool) {
+    case Tool::Open:
+        filtered = filterMask(itk::BinaryMorphologicalOpeningImageFilter<Mask, Mask, Kernel>::New());
+        break;
+    case Tool::Fill:
+        filtered = filterMask(itk::BinaryMorphologicalClosingImageFilter<Mask, Mask, Kernel>::New());
+        break;
+    case Tool::Dilate:
+        filtered = filterMask(itk::BinaryDilateImageFilter<Mask, Mask, Kernel>::New());
+        break;
+    case Tool::Erode:
+        filtered = filterMask(itk::BinaryErodeImageFilter<Mask, Mask, Kernel>::New());
+        break;
+    default:
+        return false;
+    }
+
+    const auto *result = filtered->GetBufferPointer();
+    bool changed = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (labels[i] != label && labels[i] != background) continue;
+        const auto replacement = result[i] ? label : background;
+        if (labels[i] != replacement) {
+            labels[i] = replacement;
+            changed = true;
+        }
+    }
+    if (changed) segmentation.writeRegion(roi, labels, count);
+    return changed;
 }
 
 void logAnnotationViewerState(const QString &key, const QString &message) {
@@ -1627,19 +1671,10 @@ void AnnotationSliceViewer::mousePressEvent(QMouseEvent *event) {
         getSegmentationLabelIdAtCursor(event->pos().x(), event->pos().y());
         break;
     case ToolMode::Fill:
-        runFillSegmentationLabel(event->pos().x(), event->pos().y());
-        setLinkedToolModeAndNotify(linkedViewerList, ToolMode::None);
-        break;
     case ToolMode::Open:
-        runOpenSegmentationLabel(event->pos().x(), event->pos().y());
-        setLinkedToolModeAndNotify(linkedViewerList, ToolMode::None);
-        break;
     case ToolMode::Dilate:
-        runDilateSegmentationLabel(event->pos().x(), event->pos().y());
-        setLinkedToolModeAndNotify(linkedViewerList, ToolMode::None);
-        break;
     case ToolMode::Erode:
-        runErodeSegmentationLabel(event->pos().x(), event->pos().y());
+        runMorphology(activeTool, event->pos());
         setLinkedToolModeAndNotify(linkedViewerList, ToolMode::None);
         break;
     case ToolMode::Insert:
@@ -1703,427 +1738,35 @@ void AnnotationSliceViewer::runInsertSegmentationSegmentIntoInitialSegments(int 
         });
 }
 
-void AnnotationSliceViewer::runOpenSegmentationLabel(int posX, int posY){
-    SP_LOG_INFO("segmentation", QStringLiteral("Opening the clicked segmentation label"));
-    taskRunner->run(
-        [this, posX, posY]() { openSegmentationLabel(posX, posY); },
-        [this]() {
-            orthoViewer()->refreshViewers();
-        });
-}
+void AnnotationSliceViewer::runMorphology(ToolMode tool, const QPoint &position) {
+    const auto segmentation = graphBase->pSelectedSegmentation;
+    if (!segmentation || !taskRunner) return;
 
-void AnnotationSliceViewer::runFillSegmentationLabel(int posX, int posY){
-    taskRunner->run(
-        [this, posX, posY]() { fillSegmentationLabel(posX, posY); },
-        [this]() {
-            orthoViewer()->refreshViewers();
-        });
-}
-
-void AnnotationSliceViewer::runDilateSegmentationLabel(int posX, int posY) {
-    taskRunner->run(
-        [this, posX, posY]() { dilateSegmentationLabel(posX, posY); },
-        [this]() {
-            orthoViewer()->refreshViewers();
-        });
-}
-
-void AnnotationSliceViewer::runErodeSegmentationLabel(int posX, int posY) {
-    taskRunner->run(
-        [this, posX, posY]() { erodeSegmentationLabel(posX, posY); },
-        [this]() {
-            orthoViewer()->refreshViewers();
-        });
-}
-
-// openSegmentationLabel
-void AnnotationSliceViewer::openSegmentationLabel(int posX, int posY) {
-    const qint64 startedAtMs = QDateTime::currentMSecsSinceEpoch();
-    if (graphBase->pSelectedSegmentation == nullptr) {
-        return;
+    int radius;
+    switch (tool) {
+    case ToolMode::Open:   radius = openingRadius; break;
+    case ToolMode::Fill:   radius = closingRadius; break;
+    case ToolMode::Dilate: radius = dilationRadius; break;
+    case ToolMode::Erode:  radius = erosionRadius; break;
+    default: return;
     }
-    const dataType::SegmentIdType backgroundLabel = selectedBackground(graphBase);
-
-    const qint64 firstPartStartedAtMs = QDateTime::currentMSecsSinceEpoch();
-    int x, y, z;
-    getXYZfromPixmapPos(posX, posY, x, y, z);
-    SP_LOG_DEBUG("viewer.interaction",
-                 QStringLiteral("Opening segmentation label at (%1, %2, %3)")
-                     .arg(x)
-                     .arg(y)
-                     .arg(z));
-
-
-    // calculate labelmap
-    // get roi
-    // create new empty image
-    // fill in 1:1 segment with floodfill
-    // open
-    // put back in
-
-    dataType::SegmentIdType labelAtClickPosition = graphBase->pSelectedSegmentation->GetPixel({x, y, z});
-    SP_LOG_DEBUG("segmentation",
-                 QStringLiteral("Open segmentation requested for label %1")
-                     .arg(labelAtClickPosition));
-
-    if (labelAtClickPosition == backgroundLabel) {
-        SP_LOG_WARNING("segmentation",
-                       QStringLiteral("Skipping segmentation open because clicked label matches background (%1)")
-                           .arg(backgroundLabel));
-        return void();
-    }
-
-    auto [fx, fy, fz, tx, ty, tz] = utils::calculateBoundingBoxForLabel(graphBase->pSelectedSegmentation, labelAtClickPosition);
-
-    using ROIExtractionFilterType = itk::RegionOfInterestImageFilter<dataType::SegmentsImageType, dataType::SegmentsImageType>;
-    ROIExtractionFilterType::Pointer ROIExtractionFilter = ROIExtractionFilterType::New();
-
-    dataType::SegmentsImageType::IndexType extractedCellIndex;
-    extractedCellIndex.at(0) = fx;
-    extractedCellIndex.at(1) = fy;
-    extractedCellIndex.at(2) = fz;
-
-    dataType::SegmentsImageType::SizeType extracedCellSize;
-    extracedCellSize.at(0) = tx - fx + 1;
-    extracedCellSize.at(1) = ty - fy + 1;
-    extracedCellSize.at(2) = tz - fz + 1;
-
-    dataType::SegmentsImageType::RegionType pExtracedCellROI(extractedCellIndex, extracedCellSize);
-    ROIExtractionFilter->SetInput(graphBase->pSelectedSegmentation->readImageRegion(pExtracedCellROI));
-    ROIExtractionFilter->SetRegionOfInterest(pExtracedCellROI);
-
-    dataType::SegmentsImageType ::Pointer pExtractedCell = ROIExtractionFilter->GetOutput();
-    ROIExtractionFilter->Update();
-    SP_LOG_DEBUG("segmentation",
-                 QStringLiteral("Prepared open ROI for label %1 in %2 ms")
-                     .arg(labelAtClickPosition)
-                     .arg(QDateTime::currentMSecsSinceEpoch() - firstPartStartedAtMs));
-
-    const qint64 secondPartStartedAtMs = QDateTime::currentMSecsSinceEpoch();
-    using StructuringElementType = itk::BinaryBallStructuringElement<dataType::SegmentIdType , dataType::Dimension>;
-    StructuringElementType structuringElement;
-    structuringElement.SetRadius(openingRadius);
-    structuringElement.CreateStructuringElement();
-
-    using BinaryMorphologicalOpeningImageFilterType =
-            itk::BinaryMorphologicalOpeningImageFilter<dataType::SegmentsImageType , dataType::SegmentsImageType, StructuringElementType>;
-    BinaryMorphologicalOpeningImageFilterType::Pointer openingFilter = BinaryMorphologicalOpeningImageFilterType::New();
-    openingFilter->SetInput(pExtractedCell);
-    openingFilter->SetKernel(structuringElement);
-    openingFilter->SetForegroundValue(labelAtClickPosition);
-    openingFilter->Update();
-    auto pExtractedCellClosed = openingFilter->GetOutput();
-
-    SP_LOG_DEBUG("segmentation",
-                 QStringLiteral("Applied morphological opening for label %1 in %2 ms")
-                     .arg(labelAtClickPosition)
-                     .arg(QDateTime::currentMSecsSinceEpoch() - secondPartStartedAtMs));
-//
-////     try the same thing with a fast binary dil and erode
-////    this is not faster!
-//    auto start_manual_open = utils::tic("Manual Open started: ");
-////    BinaryDilateImageFilter
-//    using BinaryDilateImageFilterType = itk::BinaryDilateImageFilter<dataType::SegmentsImageType, dataType::SegmentsImageType, StructuringElementType>;
-//    BinaryDilateImageFilterType::Pointer dilateFilter = BinaryDilateImageFilterType::New();
-//    dilateFilter->SetInput(pExtractedCell);
-//    dilateFilter->SetKernel(structuringElement);
-//    dilateFilter->SetForegroundValue(labelAtClickPosition);
-//    dilateFilter->Update();
-//
-//    using BinaryErodeImageFilterType = itk::BinaryErodeImageFilter<dataType::SegmentsImageType, dataType::SegmentsImageType, StructuringElementType>;
-//    BinaryErodeImageFilterType::Pointer erodeFilter = BinaryErodeImageFilterType::New();
-//    erodeFilter->SetInput(dilateFilter->GetOutput());
-//    erodeFilter->SetKernel(structuringElement);
-//    erodeFilter->SetForegroundValue(labelAtClickPosition);
-//    erodeFilter->Update();
-//
-//    auto pExtractedCellClosedManual = erodeFilter->GetOutput();
-//    utils::toc(start_manual_open, "Manual Open finished: ");
-
-
-
-
-
-
-//    graphBase->pGraph->ITKImageWriter<dataType::SegmentsImageType>(pExtractedCellClosed,
-//                                                                  "/home/greinerj/testClosed.nrrd");
-//    graphBase->pGraph->ITKImageWriter<dataType::SegmentsImageType>(pExtractedCell,
-//                                                                   "/home/greinerj/test.nrrd");
-
-    graphBase->pSelectedSegmentation->editImageRegion(pExtracedCellROI, [&](auto &editedImage) {
-        itk::ImageRegionIterator<dataType::SegmentsImageType> itDelete(&editedImage, pExtracedCellROI);
-        itDelete.GoToBegin();
-        while (!itDelete.IsAtEnd()) {
-            if(itDelete.Get() == labelAtClickPosition){
-                itDelete.Set(backgroundLabel);
-            }
-            ++itDelete;
-        }
-
-        // insert new label, if d
-        itk::ImageRegionConstIterator<dataType::SegmentsImageType> it(pExtractedCellClosed, pExtractedCellClosed->GetLargestPossibleRegion());
-        it.GoToBegin();
-        while (!it.IsAtEnd()) {
-            if(it.Get() == labelAtClickPosition){
-                dataType::SegmentsImageType::IndexType newIndex = it.GetIndex();
-                newIndex[0] += pExtracedCellROI.GetIndex()[0];
-                newIndex[1] += pExtracedCellROI.GetIndex()[1];
-                newIndex[2] += pExtracedCellROI.GetIndex()[2];
-                editedImage.SetPixel(newIndex, labelAtClickPosition);
-            }
-            ++it;
-        }
-
-        editedImage.Modified();
-    });
-
-    SP_LOG_INFO("segmentation",
-                QStringLiteral("Opened segmentation label %1 in %2 ms")
-                    .arg(labelAtClickPosition)
-                    .arg(QDateTime::currentMSecsSinceEpoch() - startedAtMs));
-}
-
-
-
-void AnnotationSliceViewer::fillSegmentationLabel(int posX, int posY) {
-    const qint64 startedAtMs = QDateTime::currentMSecsSinceEpoch();
-    if (graphBase->pSelectedSegmentation == nullptr) {
-        return;
-    }
-    const dataType::SegmentIdType backgroundLabel = selectedBackground(graphBase);
+    if (radius == 0) return;
 
     int x, y, z;
-    getXYZfromPixmapPos(posX, posY, x, y, z);
-    SP_LOG_DEBUG("viewer.interaction",
-                 QStringLiteral("Filling segmentation label at (%1, %2, %3)")
-                     .arg(x)
-                     .arg(y)
-                     .arg(z));
+    getXYZfromPixmapPos(position.x(), position.y(), x, y, z);
+    const dataType::SegmentsStorage::Index index{x, y, z};
+    if (!segmentation->GetLargestPossibleRegion().IsInside(index)) return;
+    const auto label = segmentation->GetPixel(index);
+    const auto background = selectedBackground(graphBase);
+    if (label == background) return;
 
-    // calculate labelmap
-
-    // get roi
-
-    // create new empty image
-
-    // fill in 1:1 segment with floodfill
-
-    // close
-
-    // put back in
-    dataType::SegmentIdType labelAtClickPosition = graphBase->pSelectedSegmentation->GetPixel({x, y, z});
-    SP_LOG_DEBUG("segmentation",
-                 QStringLiteral("Fill segmentation requested for label %1")
-                     .arg(labelAtClickPosition));
-
-    if (labelAtClickPosition == backgroundLabel) {
-        SP_LOG_WARNING("segmentation",
-                       QStringLiteral("Skipping segmentation fill because clicked label matches background (%1)")
-                           .arg(backgroundLabel));
-        return void();
-    }
-
-
-    auto [fx, fy, fz, tx, ty, tz] = utils::calculateBoundingBoxForLabel(graphBase->pSelectedSegmentation, labelAtClickPosition);
-
-    using ROIExtractionFilterType = itk::RegionOfInterestImageFilter<dataType::SegmentsImageType, dataType::SegmentsImageType>;
-    ROIExtractionFilterType::Pointer ROIExtractionFilter = ROIExtractionFilterType::New();
-
-    dataType::SegmentsImageType::IndexType extractedCellIndex;
-    extractedCellIndex.at(0) = fx;
-    extractedCellIndex.at(1) = fy;
-    extractedCellIndex.at(2) = fz;
-
-    dataType::SegmentsImageType::SizeType extracedCellSize;
-    extracedCellSize.at(0) = tx - fx + 1;
-    extracedCellSize.at(1) = ty - fy + 1;
-    extracedCellSize.at(2) = tz - fz + 1;
-
-    dataType::SegmentsImageType::RegionType pExtracedCellROI(extractedCellIndex, extracedCellSize);
-    ROIExtractionFilter->SetInput(graphBase->pSelectedSegmentation->readImageRegion(pExtracedCellROI));
-    ROIExtractionFilter->SetRegionOfInterest(pExtracedCellROI);
-
-    dataType::SegmentsImageType ::Pointer pExtractedCell = ROIExtractionFilter->GetOutput();
-    ROIExtractionFilter->Update();
-
-    using StructuringElementType = itk::BinaryBallStructuringElement<dataType::SegmentIdType , dataType::Dimension>;
-    StructuringElementType structuringElement;
-    structuringElement.SetRadius(closingRadius);
-    structuringElement.CreateStructuringElement();
-
-    using BinaryMorphologicalClosingImageFilterType =
-    itk::BinaryMorphologicalClosingImageFilter<dataType::SegmentsImageType , dataType::SegmentsImageType, StructuringElementType>;
-    BinaryMorphologicalClosingImageFilterType::Pointer closingFilter = BinaryMorphologicalClosingImageFilterType::New();
-    closingFilter->SetInput(pExtractedCell);
-    closingFilter->SetKernel(structuringElement);
-    closingFilter->SetForegroundValue(labelAtClickPosition);
-    closingFilter->Update();
-    SP_LOG_DEBUG("segmentation",
-                 QStringLiteral("Applied morphological closing for label %1 (safeBorder=%2)")
-                     .arg(labelAtClickPosition)
-                     .arg(closingFilter->GetSafeBorder()));
-
-    auto pExtractedCellClosed = closingFilter->GetOutput();
-
-//    graphBase->pGraph->ITKImageWriter<dataType::SegmentsImageType>(pExtractedCellClosed,
-//                                                                  "/home/greinerj/testClosed.nrrd");
-//    graphBase->pGraph->ITKImageWriter<dataType::SegmentsImageType>(pExtractedCell,
-//                                                                   "/home/greinerj/test.nrrd");
-
-    graphBase->pSelectedSegmentation->editImageRegion(pExtracedCellROI, [&](auto &editedImage) {
-        itk::ImageRegionIterator<dataType::SegmentsImageType> itDelete(&editedImage, pExtracedCellROI);
-        itDelete.GoToBegin();
-        while (!itDelete.IsAtEnd()) {
-            if(itDelete.Get() == labelAtClickPosition){
-                itDelete.Set(backgroundLabel);
-            }
-            ++itDelete;
-        }
-
-        // insert new label, if d
-        itk::ImageRegionConstIterator<dataType::SegmentsImageType> it(pExtractedCellClosed, pExtractedCellClosed->GetLargestPossibleRegion());
-        it.GoToBegin();
-        while (!it.IsAtEnd()) {
-            if(it.Get() == labelAtClickPosition){
-                dataType::SegmentsImageType::IndexType newIndex = it.GetIndex();
-                newIndex[0] += pExtracedCellROI.GetIndex()[0];
-                newIndex[1] += pExtracedCellROI.GetIndex()[1];
-                newIndex[2] += pExtracedCellROI.GetIndex()[2];
-                editedImage.SetPixel(newIndex, labelAtClickPosition);
-            }
-            ++it;
-        }
-
-        editedImage.Modified();
-    });
-
-    SP_LOG_INFO("segmentation",
-                QStringLiteral("Filled segmentation label %1 in %2 ms")
-                    .arg(labelAtClickPosition)
-                    .arg(QDateTime::currentMSecsSinceEpoch() - startedAtMs));
-}
-
-void AnnotationSliceViewer::dilateSegmentationLabel(int posX, int posY) {
-    if (graphBase->pSelectedSegmentation == nullptr) {
-        return;
-    }
-
-    const dataType::SegmentIdType backgroundLabel = selectedBackground(graphBase);
-    int x, y, z;
-    getXYZfromPixmapPos(posX, posY, x, y, z);
-    const dataType::SegmentIdType labelAtClickPosition = graphBase->pSelectedSegmentation->GetPixel({x, y, z});
-    if (labelAtClickPosition == backgroundLabel) {
-        return;
-    }
-
-    const int radius = std::max(0, dilationRadius);
-    const auto roi = paddedLabelRegion(graphBase->pSelectedSegmentation, labelAtClickPosition, radius);
-    using ROIExtractionFilterType = itk::RegionOfInterestImageFilter<dataType::SegmentsImageType, dataType::SegmentsImageType>;
-    auto roiExtractionFilter = ROIExtractionFilterType::New();
-    roiExtractionFilter->SetInput(graphBase->pSelectedSegmentation->readImageRegion(roi));
-    roiExtractionFilter->SetRegionOfInterest(roi);
-    auto extractedCell = roiExtractionFilter->GetOutput();
-    roiExtractionFilter->Update();
-
-    using StructuringElementType = itk::BinaryBallStructuringElement<dataType::SegmentIdType, dataType::Dimension>;
-    StructuringElementType structuringElement;
-    structuringElement.SetRadius(radius);
-    structuringElement.CreateStructuringElement();
-
-    using BinaryDilateImageFilterType =
-        itk::BinaryDilateImageFilter<dataType::SegmentsImageType, dataType::SegmentsImageType, StructuringElementType>;
-    auto dilateFilter = BinaryDilateImageFilterType::New();
-    dilateFilter->SetInput(extractedCell);
-    dilateFilter->SetKernel(structuringElement);
-    dilateFilter->SetForegroundValue(labelAtClickPosition);
-    dilateFilter->Update();
-    auto dilatedCell = dilateFilter->GetOutput();
-
-    graphBase->pSelectedSegmentation->editImageRegion(roi, [&](auto &editedImage) {
-        bool changed = false;
-        itk::ImageRegionConstIterator<dataType::SegmentsImageType> it(dilatedCell, dilatedCell->GetLargestPossibleRegion());
-        for (it.GoToBegin(); !it.IsAtEnd(); ++it) {
-            if (it.Get() != labelAtClickPosition) {
-                continue;
-            }
-
-            dataType::SegmentsImageType::IndexType newIndex = it.GetIndex();
-            newIndex[0] += roi.GetIndex()[0];
-            newIndex[1] += roi.GetIndex()[1];
-            newIndex[2] += roi.GetIndex()[2];
-
-            const auto existingLabel = editedImage.GetPixel(newIndex);
-            if (existingLabel == backgroundLabel || existingLabel == labelAtClickPosition) {
-                if (existingLabel != labelAtClickPosition) {
-                    editedImage.SetPixel(newIndex, labelAtClickPosition);
-                    changed = true;
-                }
-            }
-        }
-        if (changed) {
-            editedImage.Modified();
-        }
-    });
-}
-
-void AnnotationSliceViewer::erodeSegmentationLabel(int posX, int posY) {
-    if (graphBase->pSelectedSegmentation == nullptr) {
-        return;
-    }
-
-    const dataType::SegmentIdType backgroundLabel = selectedBackground(graphBase);
-    int x, y, z;
-    getXYZfromPixmapPos(posX, posY, x, y, z);
-    const dataType::SegmentIdType labelAtClickPosition = graphBase->pSelectedSegmentation->GetPixel({x, y, z});
-    if (labelAtClickPosition == backgroundLabel) {
-        return;
-    }
-
-    const int radius = std::max(0, erosionRadius);
-    const auto roi = paddedLabelRegion(graphBase->pSelectedSegmentation, labelAtClickPosition, radius);
-    using ROIExtractionFilterType = itk::RegionOfInterestImageFilter<dataType::SegmentsImageType, dataType::SegmentsImageType>;
-    auto roiExtractionFilter = ROIExtractionFilterType::New();
-    roiExtractionFilter->SetInput(graphBase->pSelectedSegmentation->readImageRegion(roi));
-    roiExtractionFilter->SetRegionOfInterest(roi);
-    auto extractedCell = roiExtractionFilter->GetOutput();
-    roiExtractionFilter->Update();
-
-    using StructuringElementType = itk::BinaryBallStructuringElement<dataType::SegmentIdType, dataType::Dimension>;
-    StructuringElementType structuringElement;
-    structuringElement.SetRadius(radius);
-    structuringElement.CreateStructuringElement();
-
-    using BinaryErodeImageFilterType =
-        itk::BinaryErodeImageFilter<dataType::SegmentsImageType, dataType::SegmentsImageType, StructuringElementType>;
-    auto erodeFilter = BinaryErodeImageFilterType::New();
-    erodeFilter->SetInput(extractedCell);
-    erodeFilter->SetKernel(structuringElement);
-    erodeFilter->SetForegroundValue(labelAtClickPosition);
-    erodeFilter->Update();
-    auto erodedCell = erodeFilter->GetOutput();
-
-    graphBase->pSelectedSegmentation->editImageRegion(roi, [&](auto &editedImage) {
-        itk::ImageRegionIterator<dataType::SegmentsImageType> deleteIt(&editedImage, roi);
-        for (deleteIt.GoToBegin(); !deleteIt.IsAtEnd(); ++deleteIt) {
-            if (deleteIt.Get() == labelAtClickPosition) {
-                deleteIt.Set(backgroundLabel);
-            }
-        }
-
-        itk::ImageRegionConstIterator<dataType::SegmentsImageType> it(erodedCell, erodedCell->GetLargestPossibleRegion());
-        for (it.GoToBegin(); !it.IsAtEnd(); ++it) {
-            if (it.Get() != labelAtClickPosition) {
-                continue;
-            }
-
-            dataType::SegmentsImageType::IndexType newIndex = it.GetIndex();
-            newIndex[0] += roi.GetIndex()[0];
-            newIndex[1] += roi.GetIndex()[1];
-            newIndex[2] += roi.GetIndex()[2];
-            editedImage.SetPixel(newIndex, labelAtClickPosition);
-        }
-        editedImage.Modified();
-    });
+    taskRunner->run(
+        [segmentation, label, background, tool, radius]() {
+            return applyMorphology(*segmentation, label, background, tool, radius);
+        },
+        [this](bool changed) {
+            if (changed) orthoViewer()->refreshViewers();
+        });
 }
 
 void AnnotationSliceViewer::setOpeningRadius(int radius) {

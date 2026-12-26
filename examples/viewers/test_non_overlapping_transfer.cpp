@@ -361,6 +361,53 @@ void testDialogsAndShortcut(QApplication &app) {
     control.segmentsGraph = nullptr;
     base->pSelectedSegmentationSignal = nullptr;
 }
+
+void testMorphologyWithoutSupervoxels() {
+    using Storage = segment_puzzler::StreamVByteImageStorage<dataType::SegmentIdType>;
+    auto base = std::make_shared<GraphBase>();
+    Graph graph(base, false);
+    base->pGraph = &graph;
+    base->selectedSegmentationContext->background = 255;
+    auto geometry = itk::ImageBase<3>::New();
+    geometry->SetRegions(itk::Size<3>{{13, 13, 13}});
+    auto image = Storage::create(*geometry, 255);
+    image->fillRegion({{3, 3, 3}, {7, 7, 7}}, 0);
+    image->SetPixel({5, 6, 6}, 255);
+    image->SetPixel({8, 6, 6}, 42);
+    itkSignal<dataType::SegmentIdType> signal(image, false);
+    signal.volumeContext = base->selectedSegmentationContext;
+    base->pSelectedSegmentation = image;
+    base->pSelectedSegmentationSignal = &signal;
+    TaskRunner runner;
+    OrthoViewer viewer(base, &runner);
+    viewer.addSignal(&signal);
+    viewer.setViewToMiddleOfStack();
+    viewer.resize(1200, 800);
+    QApplication::processEvents();
+    viewer.xy->setClosingRadius(1);
+    viewer.xy->setOpeningRadius(1);
+    auto apply = [&](int shortcut) {
+        key(viewer.xy, QEvent::KeyPress, shortcut);
+        click(viewer.xy, 6, 6);
+        waitForTask(runner);
+        key(viewer.xy, QEvent::KeyRelease, shortcut);
+        require(image->GetPixel({8, 6, 6}) == 42, "Morphology overwrote a neighboring label");
+    };
+
+    apply(Qt::Key_F);
+    require(image->GetPixel({5, 6, 6}) == 0, "Fill did not close the hole in object zero");
+    const auto afterFill = image->GetMTime();
+    apply(Qt::Key_F);
+    require(image->GetMTime() == afterFill, "Repeated Fill marked unchanged data as modified");
+    apply(Qt::Key_J);
+    require(image->GetPixel({2, 6, 6}) == 0, "Dilate did not grow the label without supervoxels");
+    apply(Qt::Key_K);
+    require(image->GetPixel({2, 6, 6}) == 255, "Erode did not restore the layer background");
+    image->SetPixel({1, 1, 1}, 0);
+    apply(Qt::Key_G);
+    require(image->GetPixel({1, 1, 1}) == 255, "Open did not remove the isolated voxel");
+}
+
 void testLargeVolumeThreshold() {
     using Storage = segment_puzzler::StreamVByteImageStorage<dataType::SegmentIdType>;
     auto geometry = itk::ImageBase<3>::New();
@@ -448,6 +495,7 @@ int main(int argc, char **argv) {
     if (style.open(QIODevice::ReadOnly)) app.setStyleSheet(QString::fromUtf8(style.readAll()));
     try {
         testLargeVolumeThreshold();
+        testMorphologyWithoutSupervoxels();
         testLayerBackgroundAndAllocation(settingsDirectory.path());
         testStoredSettings();
         testDialogsAndShortcut(app);
