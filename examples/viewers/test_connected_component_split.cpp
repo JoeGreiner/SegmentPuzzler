@@ -1688,6 +1688,32 @@ int testLabelOverlapReportsLargestAndSecondNonZeroOverlap() {
     return 0;
 }
 
+int testRefinementMergeSkipsBackground() {
+    for (SegmentIdType background : {0u, 255u}) {
+        auto working = makeImage(3, 1, 1);
+        working->SetPixel({1, 0, 0}, 1);
+        working->SetPixel({2, 0, 0}, 2);
+        auto fixture = buildGraphFixture(working);
+        auto refinement = makeImage(3, 1, 1);
+        refinement->FillBuffer(background);
+        itkSignal<SegmentIdType> signal(refinement, false);
+        signal.volumeContext = std::make_shared<volume_io::VolumeContext>();
+        signal.volumeContext->background = background;
+        fixture.graphBase->pSelectedRefinement = signal.imageStorage;
+        fixture.graphBase->pSelectedRefinementSignal = &signal;
+
+        fixture.graph->mergeSegmentsWithRefinement();
+        if (fixture.graph->workingNodes.size() != 2)
+            return failTest("Refinement background merged adjacent supervoxels");
+
+        signal.imageStorage->FillBuffer(background == 0 ? 7 : 0);
+        fixture.graph->mergeSegmentsWithRefinement();
+        if (fixture.graph->workingNodes.size() != 1)
+            return failTest("Shared foreground refinement did not merge adjacent supervoxels");
+    }
+    return 0;
+}
+
 int testRefinementOverlapTransferTransfersAllAboveThreshold() {
     auto workingImage = makeImage(32, 1, 1);
     for (int x = 0; x < 10; ++x) workingImage->SetPixel({x, 0, 0}, 1);
@@ -2447,6 +2473,7 @@ int main(int argc, char **argv) {
     if (int result = testLabelOverlapReportsLargestAndSecondNonZeroOverlap()) {
         return result;
     }
+    if (int result = testRefinementMergeSkipsBackground()) return result;
     if (int result = testRefinementOverlapTransferTransfersAllAboveThreshold()) {
         return result;
     }

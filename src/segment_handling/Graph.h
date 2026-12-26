@@ -405,6 +405,8 @@ public:
 
 
 private:
+    SegmentIdType refinementBackground() const;
+
     std::vector<SegmentIdType> transferNonOverlappingWorkingNodesToSegmentation(
         const std::vector<SegmentIdType> &workingLabels,
         double maximumOverlapFraction, double minimumVoxelCount,

@@ -1855,58 +1855,37 @@ Graph::SegmentsImageType::RegionType Graph::getDilatedRegionFromRoi(
 }
 
 
-// highlevel workflow:
-// calculate overlap of initial voxels with the refinement
-// if edge connects two segments with the same overlaplabel, both greater than threshold, merge them
-// if overlap higher than threshold, merge them
+Graph::SegmentIdType Graph::refinementBackground() const {
+    const auto *signal = graphBase->pSelectedRefinementSignal;
+    return signal && signal->volumeContext ? signal->volumeContext->background.value_or(0) : 0;
+}
 
-// future:
-// use different labels for manually merged segments than automatically merged labels
-// override automatic decision with manual decision, if available
 void Graph::mergeSegmentsWithRefinement() {
     ScopedGraphTimer timer(verbose, __func__, QStringLiteral("Merging segments with refinement"));
+    if (!graphBase || !graphBase->pSelectedRefinement) return;
 
-
-    if (graphBase->pSelectedRefinement != nullptr) {
-
-        std::map<dataType::SegmentIdType, LabelOverlap> overlapMap;
-        double mergeThreshold = 0.75;
-        for (auto &node : initialNodes) {
-            overlapMap[node.first] = LabelOverlap();
-            overlapMap[node.first].setPToOtherLabelImagePointer(graphBase->pSelectedRefinement);
-            overlapMap[node.first].compute(node.second->getVoxelLists());
-//            std::cout << "label: " << overlapMap[node.first].labelWithLargestOverlap << " " <<
-//                      overlapMap[node.first].largestOverlapFraction << "\n";
-        }
-
-        ScopedGraphTimer mergeTimer(verbose, __func__, QStringLiteral("Collecting refinement-driven edge merges"));
-//        get vec of edges to merge to then call mergeEdges on all of them
-        std::set<EdgeNumIdType> edgesToMerge;
-        for (auto &edge : initialLabelPairToTwoSidedInitialEdge) {
-            dataType::SegmentIdType labelA = edge.first.first;
-            dataType::SegmentIdType labelB = edge.first.second;
-            double overlapLabelA = overlapMap[labelA].largestOverlapFraction;
-            double overlapLabelB = overlapMap[labelB].largestOverlapFraction;
-            long int labelWithLargestOverlapA = overlapMap[labelA].labelWithLargestOverlap;
-            long int labelWithLargestOverlapB = overlapMap[labelB].labelWithLargestOverlap;
-
-            bool bothPointToSameLabel = labelWithLargestOverlapA == labelWithLargestOverlapB;
-            bool thresholdReached = (overlapLabelA > mergeThreshold) && (overlapLabelB > mergeThreshold);
-
-            if (bothPointToSameLabel && thresholdReached) {
-                edgesToMerge.insert(edge.second->numId);
-//                mergeEdge(edge.second.get());
-            }
-
-        }
-        mergeEdges(edgesToMerge);
-
-
-//    for (auto &feature : nodeFeatures) {
-//        feature->compute(voxels);
-//    }
-
+    constexpr double mergeThreshold = 0.75;
+    const auto background = refinementBackground();
+    std::unordered_map<SegmentIdType, SegmentIdType> refinementByNode;
+    LabelOverlap overlap;
+    overlap.setPToOtherLabelImagePointer(graphBase->pSelectedRefinement);
+    for (const auto &[id, node] : initialNodes) {
+        overlap.compute(node->getVoxelLists());
+        if (overlap.largestOverlapFraction <= mergeThreshold) continue;
+        const auto label = static_cast<SegmentIdType>(overlap.labelWithLargestOverlap);
+        if (label != background) refinementByNode.emplace(id, label);
     }
+
+    ScopedGraphTimer mergeTimer(verbose, __func__, QStringLiteral("Collecting refinement-driven edge merges"));
+    std::set<EdgeNumIdType> edgesToMerge;
+    for (const auto &[pair, edge] : initialLabelPairToTwoSidedInitialEdge) {
+        const auto a = refinementByNode.find(pair.first);
+        const auto b = refinementByNode.find(pair.second);
+        if (a != refinementByNode.end() && b != refinementByNode.end() && a->second == b->second) {
+            edgesToMerge.insert(edge->numId);
+        }
+    }
+    mergeEdges(edgesToMerge);
 }
 
 void Graph::transferSegmentsWithRefinementOverlap(double overlapThreshold) {
@@ -3266,7 +3245,7 @@ void Graph::refineWithSelectedRefinementAtPosition(int x, int y, int z) {
     try {
         static_cast<void>(refineFromImageAtPosition(
             graphBase->pSelectedRefinement,
-            signal->volumeContext ? signal->volumeContext->background.value_or(0) : 0,
+            refinementBackground(),
             SegmentsImageType::IndexType{{x, y, z}},
             permittedSeedRegion));
     } catch (const std::exception &exception) {
