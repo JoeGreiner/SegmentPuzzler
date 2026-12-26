@@ -44,10 +44,11 @@ void appendOptions(QFileDialog &dialog, QWidget *widget) {
 }
 
 void selectPath(QFileDialog &dialog, const QString &path) {
-    if (path.isEmpty()) return;
     const QFileInfo file(path);
-    dialog.setDirectory(file.absolutePath());
-    dialog.selectFile(file.fileName());
+    if (!path.isEmpty()) {
+        dialog.setDirectory(file.absolutePath());
+        dialog.selectFile(file.fileName());
+    }
     // selectFile preserves active filename edits; update the field explicitly.
     if (auto *fileName = dialog.findChild<QLineEdit *>(QStringLiteral("fileNameEdit")))
         fileName->setText(file.fileName());
@@ -208,7 +209,7 @@ VolumeExportDialog::VolumeExportDialog(QWidget *parent, const QString &suggested
     layout->addWidget(details);
     details->hide();
     appendOptions(*this, options);
-    if (context) insertionPath = context->sourcePath;
+    if (hasOriginalSegmentation()) insertionPath = context->sourcePath;
     connect(insert, &QCheckBox::toggled, this, &VolumeExportDialog::changeMode);
     connect(this, &QFileDialog::currentChanged, this, [this](const QString &) { updateTarget(); });
     if (auto *fileName = findChild<QLineEdit *>(QStringLiteral("fileNameEdit")))
@@ -218,6 +219,11 @@ VolumeExportDialog::VolumeExportDialog(QWidget *parent, const QString &suggested
     connect(policy, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         background->setText(QString::number(policy->currentIndex() == 0 && context ? context->background.value_or(0) : 0));
     });
+}
+
+bool VolumeExportDialog::hasOriginalSegmentation() const {
+    // Derived layers retain the source geometry and path but have their own label IDs.
+    return context && !context->sourcePath.isEmpty() && !context->originalLabels.empty();
 }
 
 void VolumeExportDialog::changeMode(bool inserting) {
@@ -244,7 +250,8 @@ void VolumeExportDialog::updateTarget() {
     const QString path = selectedFiles().value(0);
     const auto position = targetStart();
     const auto originalStart = context && context->crop ? context->crop->start : volume_io::Coordinates{};
-    const bool same = context && volume_io::canonicalPath(path) == context->sourcePath && position == originalStart;
+    const bool same = hasOriginalSegmentation() && position == originalStart &&
+                      volume_io::canonicalPath(path) == context->sourcePath;
     policy->setCurrentIndex(same ? 0 : 1);
     background->setText(QString::number(same ? context->background.value_or(0) : 0));
 }

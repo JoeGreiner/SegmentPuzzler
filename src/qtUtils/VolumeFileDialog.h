@@ -58,6 +58,7 @@ public:
 protected:
     void accept() override;
 private:
+    bool hasOriginalSegmentation() const;
     void changeMode(bool inserting);
     void updateTarget();
     QCheckBox *insert;

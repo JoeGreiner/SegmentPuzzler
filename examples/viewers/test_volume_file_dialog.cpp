@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
         auto context = std::make_shared<volume_io::VolumeContext>();
         context->sourcePath = volume_io::canonicalPath(path);
         context->originalSize = {{20, 30, 40}}; context->crop = defaults.region; context->background = 8;
+        context->originalLabels = {0, 8};
         const auto exportPath = files.filePath("crop-export.nrrd");
         VolumeExportDialog save(nullptr, exportPath, {{5, 6, 7}}, context);
         save.show(); application.processEvents();
@@ -75,6 +76,22 @@ int main(int argc, char **argv) {
         field<QLineEdit>(save, "fileNameEdit")->setText(files.filePath("different.nrrd"));
         require(save.writeOptions().labelPolicy == volume_io::LabelPolicy::Independent, "Typed target retained original-target defaults");
         save.reject();
+        VolumeExportDialog derived(nullptr, exportPath, {{5, 6, 7}}, volume_io::derivedContext(context));
+        derived.show();
+        application.processEvents();
+        auto *insertDerived = field<QCheckBox>(derived, "insertRegionCheckBox");
+        insertDerived->setChecked(true);
+        auto *fileName = field<QLineEdit>(derived, "fileNameEdit");
+        require(fileName->text().isEmpty() && derived.targetStart() == defaults.region->start,
+                "Derived segmentation must start with an empty insertion target and retain its crop position");
+        fileName->setText(path);
+        require(volume_io::canonicalPath(derived.selectedFiles().value(0)) == context->sourcePath &&
+                derived.writeOptions().labelPolicy == volume_io::LabelPolicy::Independent,
+                "Derived segmentation inherited the supervoxel label mapping");
+        insertDerived->setChecked(false);
+        insertDerived->setChecked(true);
+        require(volume_io::canonicalPath(derived.selectedFiles().value(0)) == context->sourcePath,
+                "Switching modes lost the explicitly selected insertion target");
         VolumeExportDialog unsourced(nullptr, exportPath, {{2, 2, 2}}, nullptr);
         require(unsourced.targetStart() == volume_io::Coordinates{}, "Missing provenance must default to zero");
         std::cout << "Crop and insertion dialog tests passed\n";
